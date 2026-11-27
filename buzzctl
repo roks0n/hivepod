@@ -1,0 +1,631 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AGENTS_DIR="${ROOT_DIR}/agents"
+DEFAULT_IMAGE="${BUZZ_AGENT_IMAGE:-buzz-agent-sandbox:latest}"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+die() {
+  printf 'ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+info() {
+  printf '==> %s\n' "$*"
+}
+
+detect_engine() {
+  if [[ -n "${CONTAINER_ENGINE:-}" ]]; then
+    printf '%s' "${CONTAINER_ENGINE}"
+    return
+  fi
+  if command -v docker >/dev/null 2>&1; then
+    printf 'docker'
+  elif command -v podman >/dev/null 2>&1; then
+    printf 'podman'
+  else
+    die "Neither docker nor podman found in PATH"
+  fi
+}
+
+ENGINE="$(detect_engine)"
+
+compose_cmd() {
+  if "${ENGINE}" compose version >/dev/null 2>&1; then
+    printf '%s compose' "${ENGINE}"
+  elif command -v docker-compose >/dev/null 2>&1; then
+    printf 'docker-compose'
+  else
+    die "Docker Compose v2 ('${ENGINE} compose') is required"
+  fi
+}
+
+validate_name() {
+  local name="$1"
+  if [[ ! "${name}" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+    die "Invalid agent name '${name}'. Use lowercase letters, numbers, hyphens, or underscores (must start with alphanumeric)."
+  fi
+}
+
+env_file_for() {
+  printf '%s/%s.env' "${AGENTS_DIR}" "$1"
+}
+
+# Safely read a single KEY=VALUE from an env file without executing shell code
+read_env_var() {
+  local file="$1"
+  local key="$2"
+  local default_val="${3:-}"
+  local line val
+
+  line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}=" "${file}" | tail -n 1 || true)"
+  if [[ -z "${line}" ]]; then
+    printf '%s' "${default_val}"
+    return
+  fi
+
+  val="${line#*=}"
+  # Trim surrounding whitespace
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+
+  # Strip matching single or double quotes
+  if [[ "${val}" == \"*\" && "${val}" == *\" && ${#val} -ge 2 ]]; then
+    val="${val:1:${#val}-2}"
+  elif [[ "${val}" == \'*\' && "${val}" == *\' && ${#val} -ge 2 ]]; then
+    val="${val:1:${#val}-2}"
+  fi
+
+  printf '%s' "${val}"
+}
+
+list_configured_agents() {
+  local f base
+  shopt -s nullglob
+  for f in "${AGENTS_DIR}"/*.env; do
+    base="$(basename "${f}" .env)"
+    [[ "${base}" == ".env.example" ]] && continue
+    printf '%s\n' "${base}"
+  done
+  shopt -u nullglob
+}
+
+# Run docker compose scoped strictly to one named instance
+run_instance_compose() {
+  local name="$1"
+  shift
+
+  validate_name "${name}"
+  local env_file
+  env_file="$(env_file_for "${name}")"
+  [[ -f "${env_file}" ]] || die "Config not found: ${env_file} (run './buzzctl init ${name}' first)"
+
+  local compose_files=(-f "${ROOT_DIR}/docker-compose.yml")
+  local prompt_file ssh_key_file
+
+  prompt_file="$(read_env_var "${env_file}" "AGENT_PROMPT_FILE" "")"
+  if [[ -z "${prompt_file}" && -f "${AGENTS_DIR}/${name}.prompt.md" ]]; then
+    prompt_file="${AGENTS_DIR}/${name}.prompt.md"
+  fi
+  if [[ -n "${prompt_file}" ]]; then
+    [[ -f "${prompt_file}" ]] || die "Prompt file not found: ${prompt_file}"
+    compose_files+=(-f "${ROOT_DIR}/docker-compose.prompt.yml")
+  fi
+
+  ssh_key_file="$(read_env_var "${env_file}" "AGENT_SSH_KEY_FILE" "")"
+  if [[ -z "${ssh_key_file}" && -f "${AGENTS_DIR}/${name}.key" ]]; then
+    ssh_key_file="${AGENTS_DIR}/${name}.key"
+  fi
+  if [[ -n "${ssh_key_file}" ]]; then
+    [[ -f "${ssh_key_file}" ]] || die "SSH key file not found: ${ssh_key_file}"
+    compose_files+=(-f "${ROOT_DIR}/docker-compose.ssh.yml")
+  fi
+
+  local image mem cpus pids ro runtime
+  image="$(read_env_var "${env_file}" "AGENT_IMAGE" "${DEFAULT_IMAGE}")"
+  mem="$(read_env_var "${env_file}" "AGENT_MEM_LIMIT" "2g")"
+  cpus="$(read_env_var "${env_file}" "AGENT_CPUS" "2.0")"
+  pids="$(read_env_var "${env_file}" "AGENT_PIDS_LIMIT" "512")"
+  ro="$(read_env_var "${env_file}" "AGENT_READ_ONLY_ROOTFS" "true")"
+  runtime="$(read_env_var "${env_file}" "AGENT_RUNTIME" "buzz-agent")"
+
+  local compose_bin
+  # shellcheck disable=SC2206
+  compose_bin=($(compose_cmd))
+
+  AGENT_NAME="${name}" \
+  AGENT_ENV_FILE="${env_file}" \
+  AGENT_IMAGE="${image}" \
+  AGENT_MEM_LIMIT="${mem}" \
+  AGENT_CPUS="${cpus}" \
+  AGENT_PIDS_LIMIT="${pids}" \
+  AGENT_READ_ONLY_ROOTFS="${ro}" \
+  AGENT_RUNTIME="${runtime}" \
+  AGENT_PROMPT_FILE="${prompt_file}" \
+  AGENT_SSH_KEY_FILE="${ssh_key_file}" \
+    "${compose_bin[@]}" -p "buzz-agent-${name}" "${compose_files[@]}" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+cmd_build() {
+  local target="full"
+  local image="${DEFAULT_IMAGE}"
+  local sprig_image="ghcr.io/block/buzz-sprig:main"
+  local extra_args=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --target)
+        target="$2"; shift 2 ;;
+      --image|-t)
+        image="$2"; shift 2 ;;
+      --sprig-image)
+        sprig_image="$2"; shift 2 ;;
+      --no-cache|--pull)
+        extra_args+=("$1"); shift ;;
+      *)
+        die "Unknown build option: $1" ;;
+    esac
+  done
+
+  info "Building ${image} (target=${target}, sprig=${sprig_image})"
+  "${ENGINE}" build \
+    --target "${target}" \
+    --build-arg "SPRIG_IMAGE=${sprig_image}" \
+    -t "${image}" \
+    "${extra_args[@]}" \
+    "${ROOT_DIR}"
+}
+
+generate_nostr_keypair() {
+  # Uses python3 or node inside the sandbox image (or host) to generate a valid secp256k1 Nostr keypair,
+  # or calls `buzz` CLI if available.
+  if "${ENGINE}" image inspect "${DEFAULT_IMAGE}" >/dev/null 2>&1; then
+    "${ENGINE}" run --rm --entrypoint /usr/local/bin/buzz "${DEFAULT_IMAGE}" key generate 2>/dev/null && return 0
+  fi
+
+  # Pure fallback using openssl / python3 on host or container if buzz CLI subcommand differs
+  python3 - <<'PY' 2>/dev/null || die "Could not generate keypair (build image first with './buzzctl build' or install python3)"
+import secrets
+hex_sk = secrets.token_hex(32)
+CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+def polymod(values):
+    gen = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+    chk = 1
+    for v in values:
+        b = chk >> 25
+        chk = ((chk & 0x1ffffff) << 5) ^ v
+        for i in range(5):
+            chk ^= gen[i] if ((b >> i) & 1) else 0
+    return chk
+def hrp_expand(hrp):
+    return [ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp]
+def convertbits(data, frombits, tobits, pad=True):
+    acc, bits, ret, maxv = 0, 0, [], (1 << tobits) - 1
+    for value in data:
+        acc = (acc << frombits) | value
+        bits += frombits
+        while bits >= tobits:
+            bits -= tobits
+            ret.append((acc >> bits) & maxv)
+    if pad and bits:
+        ret.append((acc << (tobits - bits)) & maxv)
+    return ret
+def bech32_encode(hrp, data_bytes):
+    data = convertbits(data_bytes, 8, 5)
+    vals = hrp_expand(hrp) + data
+    pm = polymod(vals + [0, 0, 0, 0, 0, 0]) ^ 1
+    checksum = [(pm >> 5 * (5 - i)) & 31 for i in range(6)]
+    return hrp + "1" + "".join(CHARSET[d] for d in data + checksum)
+
+# Compute secp256k1 x-only pubkey (BIP-340 / Nostr) in pure Python
+P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+Gx = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798
+Gy = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8
+def point_add(p1, p2):
+    if p1 is None: return p2
+    if p2 is None: return p1
+    x1, y1 = p1; x2, y2 = p2
+    if x1 == x2 and y1 != y2: return None
+    if x1 == x2:
+        lam = (3 * x1 * x1) * pow(2 * y1, P - 2, P) % P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, P - 2, P) % P
+    x3 = (lam * lam - x1 - x2) % P
+    y3 = (lam * (x1 - x3) - y1) % P
+    return (x3, y3)
+def point_mul(k, p):
+    r = None; addend = p
+    while k:
+        if k & 1: r = point_add(r, addend)
+        addend = point_add(addend, addend)
+        k >>= 1
+    return r
+
+sk_int = int(hex_sk, 16)
+pk_x, _ = point_mul(sk_int, (Gx, Gy))
+pk_bytes = pk_x.to_bytes(32, "big")
+sk_bytes = bytes.fromhex(hex_sk)
+print(f"nsec:   {bech32_encode('nsec', sk_bytes)}")
+print(f"npub:   {bech32_encode('npub', pk_bytes)}")
+print(f"sk_hex: {hex_sk}")
+print(f"pk_hex: {pk_bytes.hex()}")
+PY
+}
+
+cmd_keygen() {
+  generate_nostr_keypair
+}
+
+cmd_init() {
+  local name=""
+  local runtime="buzz-agent"
+  local do_keygen=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --runtime)
+        runtime="$2"; shift 2 ;;
+      --keygen)
+        do_keygen=1; shift ;;
+      -*)
+        die "Unknown init option: $1" ;;
+      *)
+        [[ -z "${name}" ]] || die "Unexpected argument: $1"
+        name="$1"; shift ;;
+    esac
+  done
+
+  [[ -n "${name}" ]] || die "Usage: ./buzzctl init <name> [--runtime buzz-agent|claude|codex] [--keygen]"
+  validate_name "${name}"
+
+  mkdir -p "${AGENTS_DIR}"
+  local target_env
+  target_env="$(env_file_for "${name}")"
+  [[ ! -e "${target_env}" ]] || die "Instance config already exists: ${target_env}"
+
+  cp "${AGENTS_DIR}/.env.example" "${target_env}"
+  chmod 0600 "${target_env}"
+
+  # Set runtime and display name
+  sed -i "s|^AGENT_RUNTIME=.*|AGENT_RUNTIME=${runtime}|" "${target_env}"
+  sed -i "s|^# BUZZ_ACP_DISPLAY_NAME=.*|BUZZ_ACP_DISPLAY_NAME=${name}|" "${target_env}"
+
+  if [[ "${do_keygen}" -eq 1 ]]; then
+    local key_out nsec npub pk_hex
+    key_out="$(generate_nostr_keypair)"
+    nsec="$(printf '%s\n' "${key_out}" | awk '/^nsec:/ {print $2}')"
+    npub="$(printf '%s\n' "${key_out}" | awk '/^npub:/ {print $2}')"
+    pk_hex="$(printf '%s\n' "${key_out}" | awk '/^pk_hex:/ {print $2}')"
+    if [[ -n "${nsec}" ]]; then
+      sed -i "s|^BUZZ_PRIVATE_KEY=.*|BUZZ_PRIVATE_KEY=${nsec}|" "${target_env}"
+      info "Generated Nostr identity for '${name}'"
+      printf '  npub:   %s\n' "${npub}"
+      printf '  pk_hex: %s\n' "${pk_hex}"
+      printf '  (Private key written to %s with mode 0600)\n' "${target_env}"
+    fi
+  fi
+
+  info "Created ${target_env} (chmod 600)"
+  printf 'Next steps:\n'
+  printf '  1. Edit %s to set your relay URL, API key(s), and any custom env vars\n' "${target_env}"
+  printf '  2. Register the agent pubkey on your Buzz relay / community\n'
+  printf '  3. Start it with: ./buzzctl up %s\n' "${name}"
+}
+
+validate_instance_env() {
+  local name="$1"
+  local env_file
+  env_file="$(env_file_for "${name}")"
+  local priv_key
+  priv_key="$(read_env_var "${env_file}" "BUZZ_PRIVATE_KEY" "")"
+  [[ -n "${priv_key}" ]] || die "BUZZ_PRIVATE_KEY is empty in ${env_file}"
+}
+
+cmd_up() {
+  local all=0
+  local do_build=0
+  local names=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --all) all=1; shift ;;
+      --build) do_build=1; shift ;;
+      -*) die "Unknown up option: $1" ;;
+      *) names+=("$1"); shift ;;
+    esac
+  done
+
+  if [[ "${do_build}" -eq 1 ]]; then
+    cmd_build
+  fi
+
+  if [[ "${all}" -eq 1 ]]; then
+    mapfile -t names < <(list_configured_agents)
+    [[ ${#names[@]} -gt 0 ]] || die "No agent configs found in ${AGENTS_DIR}/*.env"
+  fi
+  [[ ${#names[@]} -gt 0 ]] || die "Usage: ./buzzctl up <name...> | --all [--build]"
+
+  for name in "${names[@]}"; do
+    validate_instance_env "${name}"
+    info "Starting agent '${name}'"
+    run_instance_compose "${name}" up -d
+  done
+}
+
+cmd_down() {
+  local all=0
+  local extra=()
+  local names=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --all) all=1; shift ;;
+      --volumes|-v) extra+=(-v); shift ;;
+      -*) die "Unknown down option: $1" ;;
+      *) names+=("$1"); shift ;;
+    esac
+  done
+
+  if [[ "${all}" -eq 1 ]]; then
+    mapfile -t names < <(list_configured_agents)
+    [[ ${#names[@]} -gt 0 ]] || die "No agent configs found in ${AGENTS_DIR}/*.env"
+  fi
+  [[ ${#names[@]} -gt 0 ]] || die "Usage: ./buzzctl down <name...> | --all [--volumes]"
+
+  for name in "${names[@]}"; do
+    info "Stopping agent '${name}'"
+    run_instance_compose "${name}" down "${extra[@]}"
+  done
+}
+
+cmd_rm() {
+  local keep_volumes=0
+  local assume_yes=0
+  local names=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --keep-volumes) keep_volumes=1; shift ;;
+      -y|--yes|--force|-f) assume_yes=1; shift ;;
+      -*) die "Unknown rm option: $1" ;;
+      *) names+=("$1"); shift ;;
+    esac
+  done
+
+  [[ ${#names[@]} -gt 0 ]] || die "Usage: ./buzzctl rm <name...> [--keep-volumes] [-y|--yes]"
+
+  for name in "${names[@]}"; do
+    validate_name "${name}"
+    local env_file prompt_file key_file has_container
+    env_file="$(env_file_for "${name}")"
+    prompt_file="${AGENTS_DIR}/${name}.prompt.md"
+    key_file="${AGENTS_DIR}/${name}.key"
+    has_container="$("${ENGINE}" ps -a --filter "name=^/buzz-agent-${name}$" --format '{{.ID}}' 2>/dev/null | head -n 1 || true)"
+
+    if [[ ! -f "${env_file}" && ! -f "${prompt_file}" && ! -f "${key_file}" && -z "${has_container}" ]]; then
+      die "Agent '${name}' not found (no config in ${AGENTS_DIR} and no container buzz-agent-${name})"
+    fi
+
+    if [[ "${assume_yes}" -ne 1 ]]; then
+      local scope="container, volumes, and local config"
+      [[ "${keep_volumes}" -eq 1 ]] && scope="container and local config (keeping volumes)"
+      printf "Remove agent '%s' (%s)? [y/N] " "${name}" "${scope}"
+      local reply=""
+      read -r reply
+      if [[ ! "${reply}" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+        info "Skipped '${name}'"
+        continue
+      fi
+    fi
+
+    info "Removing agent '${name}'"
+    if [[ -f "${env_file}" ]]; then
+      if [[ "${keep_volumes}" -eq 1 ]]; then
+        run_instance_compose "${name}" down --remove-orphans || true
+      else
+        run_instance_compose "${name}" down -v --remove-orphans || true
+      fi
+    else
+      "${ENGINE}" rm -f "buzz-agent-${name}" >/dev/null 2>&1 || true
+      "${ENGINE}" network rm "buzz-agent-${name}_default" >/dev/null 2>&1 || true
+      if [[ "${keep_volumes}" -ne 1 ]]; then
+        "${ENGINE}" volume rm "buzz-agent-${name}_workspace" "buzz-agent-${name}_home" >/dev/null 2>&1 || true
+      fi
+    fi
+
+    rm -f "${env_file}" "${prompt_file}" "${key_file}"
+    info "Removed '${name}'"
+  done
+}
+
+cmd_restart() {
+  local all=0
+  local names=()
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --all) all=1; shift ;;
+      -*) die "Unknown restart option: $1" ;;
+      *) names+=("$1"); shift ;;
+    esac
+  done
+
+  if [[ "${all}" -eq 1 ]]; then
+    mapfile -t names < <(list_configured_agents)
+    [[ ${#names[@]} -gt 0 ]] || die "No agent configs found in ${AGENTS_DIR}/*.env"
+  fi
+  [[ ${#names[@]} -gt 0 ]] || die "Usage: ./buzzctl restart <name...> | --all"
+
+  for name in "${names[@]}"; do
+    validate_instance_env "${name}"
+    info "Recreating agent '${name}' (reloading env)"
+    run_instance_compose "${name}" up -d --force-recreate
+  done
+}
+
+cmd_ps() {
+  printf '%-18s %-12s %-18s %-10s %s\n' "INSTANCE" "RUNTIME" "STATUS" "LIMITS" "CONTAINER"
+  printf '%-18s %-12s %-18s %-10s %s\n' "--------" "-------" "------" "------" "---------"
+
+  local seen=()
+  local name env_file runtime mem cpus status cid
+
+  while IFS= read -r name; do
+    [[ -z "${name}" ]] && continue
+    seen+=("${name}")
+    env_file="$(env_file_for "${name}")"
+    runtime="$(read_env_var "${env_file}" "AGENT_RUNTIME" "buzz-agent")"
+    mem="$(read_env_var "${env_file}" "AGENT_MEM_LIMIT" "2g")"
+    cpus="$(read_env_var "${env_file}" "AGENT_CPUS" "2.0")"
+    status="$("${ENGINE}" ps -a --filter "name=^/buzz-agent-${name}$" --format '{{.Status}}' 2>/dev/null | head -n 1 || true)"
+    cid="$("${ENGINE}" ps -a --filter "name=^/buzz-agent-${name}$" --format '{{.ID}}' 2>/dev/null | head -n 1 || true)"
+    [[ -z "${status}" ]] && status="stopped"
+    [[ -z "${cid}" ]] && cid="-"
+    printf '%-18s %-12s %-18s %-10s %s\n' "${name}" "${runtime}" "${status}" "${mem}/${cpus}c" "${cid}"
+  done < <(list_configured_agents)
+
+  if [[ ${#seen[@]} -eq 0 ]]; then
+    printf '(no configured instances in agents/*.env — run ./buzzctl init <name>)\n'
+  fi
+}
+
+cmd_logs() {
+  local name="${1:-}"
+  [[ -n "${name}" ]] || die "Usage: ./buzzctl logs <name> [-f] [--tail N]"
+  shift
+  run_instance_compose "${name}" logs "$@"
+}
+
+cmd_exec() {
+  local name="${1:-}"
+  [[ -n "${name}" ]] || die "Usage: ./buzzctl exec <name> [command...]"
+  shift
+  if [[ $# -eq 0 ]]; then
+    run_instance_compose "${name}" exec agent bash
+  else
+    run_instance_compose "${name}" exec agent "$@"
+  fi
+}
+
+cmd_env() {
+  local name="${1:-}"
+  [[ -n "${name}" ]] || die "Usage: ./buzzctl env <name>"
+  validate_name "${name}"
+  local env_file
+  env_file="$(env_file_for "${name}")"
+  [[ -f "${env_file}" ]] || die "Config not found: ${env_file}"
+
+  printf 'Configured environment keys in %s (values redacted):\n' "${env_file}"
+  awk -F= '/^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    {
+      key=$1; gsub(/^[[:space:]]*(export[[:space:]]+)?|[[:space:]]*$/, "", key);
+      val=substr($0, index($0, "=") + 1);
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", val);
+      state=(length(val) > 0 ? "<set>" : "<empty>");
+      printf "  %-34s %s\n", key, state;
+    }' "${env_file}"
+}
+
+cmd_deploy() {
+  local target_host="${1:-}"
+  local remote_dir="${2:-~/buzz-agent}"
+  local target_instance="${3:---all}"
+
+  [[ -n "${target_host}" ]] || die "Usage: ./buzzctl deploy <user@host> [remote-dir] [instance-name|--all]"
+  command -v rsync >/dev/null 2>&1 || die "rsync is required for deploy"
+  command -v ssh >/dev/null 2>&1 || die "ssh is required for deploy"
+
+  info "Syncing project files to ${target_host}:${remote_dir}"
+  ssh "${target_host}" "mkdir -p ${remote_dir}/agents"
+  rsync -az --delete \
+    --exclude '.git/' \
+    --exclude 'agents/*.env' \
+    --exclude 'agents/*.key' \
+    --exclude 'agents/*.pem' \
+    "${ROOT_DIR}/" "${target_host}:${remote_dir}/"
+
+  local names=()
+  if [[ "${target_instance}" == "--all" ]]; then
+    mapfile -t names < <(list_configured_agents)
+  else
+    validate_name "${target_instance}"
+    names=("${target_instance}")
+  fi
+
+  if [[ ${#names[@]} -gt 0 ]]; then
+    for name in "${names[@]}"; do
+      local env_file
+      env_file="$(env_file_for "${name}")"
+      [[ -f "${env_file}" ]] || die "Config not found: ${env_file}"
+      info "Uploading config for '${name}' (mode 0600)"
+      rsync -az --chmod=F600 "${env_file}" "${target_host}:${remote_dir}/agents/${name}.env"
+      if [[ -f "${AGENTS_DIR}/${name}.prompt.md" ]]; then
+        rsync -az --chmod=F600 "${AGENTS_DIR}/${name}.prompt.md" "${target_host}:${remote_dir}/agents/${name}.prompt.md"
+      fi
+      if [[ -f "${AGENTS_DIR}/${name}.key" ]]; then
+        rsync -az --chmod=F600 "${AGENTS_DIR}/${name}.key" "${target_host}:${remote_dir}/agents/${name}.key"
+      fi
+    done
+
+    info "Building image and starting agent(s) on ${target_host}"
+    ssh "${target_host}" "cd ${remote_dir} && ./buzzctl build && ./buzzctl up ${target_instance}"
+  else
+    info "No local agents/*.env found; building image on ${target_host}"
+    ssh "${target_host}" "cd ${remote_dir} && ./buzzctl build"
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+buzzctl — Manage multiple isolated Buzz (buzz.xyz) agent containers on one host
+
+Usage:
+  ./buzzctl build [--target full|minimal] [--no-cache] [--sprig-image IMAGE]
+  ./buzzctl keygen
+  ./buzzctl init <name> [--runtime buzz-agent|claude|codex|custom] [--keygen]
+  ./buzzctl up <name...> | --all [--build]
+  ./buzzctl down <name...> | --all [--volumes]
+  ./buzzctl rm <name...> [--keep-volumes] [-y|--yes]
+  ./buzzctl restart <name...> | --all
+  ./buzzctl ps
+  ./buzzctl logs <name> [-f] [--tail N]
+  ./buzzctl exec <name> [command...]
+  ./buzzctl env <name>
+  ./buzzctl deploy <user@host> [remote-dir] [instance-name|--all]
+
+Examples:
+  ./buzzctl build
+  ./buzzctl init coder --runtime claude --keygen
+  ./buzzctl init researcher --runtime buzz-agent --keygen
+  ./buzzctl up --all
+  ./buzzctl ps
+  ./buzzctl logs coder -f
+  ./buzzctl deploy ubuntu@my-server.example.com ~/buzz-agent --all
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+  build)   cmd_build "$@" ;;
+  keygen)  cmd_keygen "$@" ;;
+  init)    cmd_init "$@" ;;
+  up)      cmd_up "$@" ;;
+  down)    cmd_down "$@" ;;
+  rm)      cmd_rm "$@" ;;
+  restart) cmd_restart "$@" ;;
+  ps)      cmd_ps "$@" ;;
+  logs)    cmd_logs "$@" ;;
+  exec)    cmd_exec "$@" ;;
+  env)     cmd_env "$@" ;;
+  deploy)  cmd_deploy "$@" ;;
+  help|-h|--help) usage ;;
+  *) die "Unknown command '${cmd}'. Run './buzzctl help' for usage." ;;
+esac

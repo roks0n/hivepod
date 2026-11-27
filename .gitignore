@@ -1,0 +1,10 @@
+# Keep per-instance secrets out of git
+agents/*.env
+!agents/.env.example
+agents/*.key
+agents/*.pem
+agents/*.secret
+agents/*.secret.*
+.env
+.env.*
+!.env.example

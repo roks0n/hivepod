@@ -1,0 +1,7 @@
+services:
+  agent:
+    volumes:
+      - type: bind
+        source: ${AGENT_SSH_KEY_FILE:?AGENT_SSH_KEY_FILE is required}
+        target: /run/secrets/ssh_key
+        read_only: true
