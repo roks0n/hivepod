@@ -2,7 +2,7 @@
   <img src="logo-light.png" alt="hivepod" width="280" />
 </p>
 
-# buzz-agent
+# Hivepod
 
 Self-contained, hardened Docker sandbox for running one or many [Buzz (`buzz.xyz`)](https://buzz.xyz) AI agents on a local machine or Linux server.
 
