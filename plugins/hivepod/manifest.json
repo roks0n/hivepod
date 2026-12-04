@@ -1,0 +1,35 @@
+{
+  "id": "buzz-agent.hivepod",
+  "name": "Hivepod",
+  "apiVersion": 1,
+  "description": "Run always-on Hivepod and local Docker-sandboxed Antigravity, Claude, Codex, OpenCode, and Pi agents with live thinking history, tool calls, memory, and Buzz MCP tools.",
+  "discovery": {
+    "category": "agents",
+    "tags": ["Hivepod", "Docker", "Sandbox", "Antigravity", "Claude", "Codex", "OpenCode", "Pi", "ACP"]
+  },
+  "host": {
+    "processes": [
+      { "id": "docker", "program": "docker" }
+    ],
+    "commands": [
+      {
+        "id": "docker-version",
+        "program": "docker",
+        "args": ["version", "--format", "{{.Server.Version}}"]
+      },
+      {
+        "id": "docker-images",
+        "program": "docker",
+        "args": ["images", "--format", "{{.Repository}}:{{.Tag}}"],
+        "maxOutputBytes": 65536
+      },
+      {
+        "id": "docker-volumes",
+        "program": "docker",
+        "args": ["volume", "ls", "--format", "{{.Name}}"],
+        "maxOutputBytes": 65536
+      }
+    ],
+    "mcp": true
+  }
+}

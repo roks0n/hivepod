@@ -1,10 +1,28 @@
-# Keep per-instance secrets out of git
-agents/*.env
+# Keep per-instance agent configs, prompts, and secrets out of git
+agents/*
 !agents/.env.example
-agents/*.key
-agents/*.pem
-agents/*.secret
-agents/*.secret.*
+!agents/*.example
+
+# Secrets & keys anywhere in the repo
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+*.secret.*
+
+# Runtime & language artifacts
+__pycache__/
+*.py[cod]
+node_modules/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
