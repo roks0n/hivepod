@@ -54,6 +54,20 @@ This repository includes a Buzz 1.x Desktop (`block/buzz-app`) Cordis plugin in 
    - **OpenCode (Hivepod)**: on-demand local sandbox with free OpenCode Zen models or `./buzzctl login buzz-opencode-<id>`.
    - **Pi (Hivepod)**: on-demand local sandbox authenticated with `./buzzctl login buzz-pi-<id>` (`/login`) or `./buzzctl sync-pi`.
 
+### Creating an agent in Buzz Desktop
+
+**1. Enable Hivepod in Settings > Manage plugins**
+
+![Hivepod enabled in Buzz Desktop Settings > Manage plugins](docs/media/01-settings-plugins.png)
+
+| 2. Choose Hivepod, runtime, model, and thinking | 3. Set instructions, auth volume, and `tools.env` |
+|---|---|
+| ![Create agent dialog with Hivepod harness, Claude runtime, model, and thinking](docs/media/02-create-agent-harness.png) | ![Create agent dialog with instructions, Claude account, sandbox auth volume, and tools env file](docs/media/03-create-agent-config.png) |
+
+| 4. Manage the running container and teammate access | 5. Inspect persisted thinking and tool transcripts |
+|---|---|
+| ![Agent sidebar Identity tab showing running Hivepod standalone container and access policy](docs/media/04-hivepod-settings.png) | ![Agent sidebar Activity tab showing persisted ACP thinking and tool-call transcript](docs/media/05-hivepod-activity.png) |
+
 ### Granting gated tools in Buzz Desktop
 
 To give a Buzz Desktop plugin agent access to `gh`, `aws`, `sentry-cli`/Sentry MCP, Grafana MCP, or read-only Alchemy Usage MCP (`ALCHEMY_ACCESS_KEY`):
@@ -236,5 +250,6 @@ git clone <your-repo-url> buzz-agent && cd buzz-agent
 │       ├── plugin.js                # Zero-import Cordis plugin (Hivepod + 5 sandbox harnesses)
 │       └── README.md                # Hivepod plugin install and activity history notes
 └── docs/
+    ├── media/                       # Buzz Desktop Hivepod walkthrough screenshots
     └── remote-desktop-agents-plan.md # Design plan for remote 24/7 Buzz Desktop agents
 ```
