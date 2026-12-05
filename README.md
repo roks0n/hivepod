@@ -231,6 +231,7 @@ git clone <your-repo-url> buzz-agent && cd buzz-agent
 │   └── alchemy-usage-mcp.mjs        # Strictly read-only Alchemy Usage stdio MCP server and CLI
 ├── plugins/
 │   └── hivepod/
+│       ├── icon.png                 # Buzz Desktop plugin icon (48x48 PNG)
 │       ├── manifest.json            # Buzz 1.x Desktop plugin manifest and host grants
 │       ├── plugin.js                # Zero-import Cordis plugin (Hivepod + 5 sandbox harnesses)
 │       └── README.md                # Hivepod plugin install and activity history notes

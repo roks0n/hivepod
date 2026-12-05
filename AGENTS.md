@@ -27,6 +27,7 @@ There is no build pipeline, bundler, or root `package.json`. Every host and cont
 | `docker/standalone-ctl.py` | Installed at `/usr/local/bin/buzz-standalone-ctl`. Container-side manager for keys, `agent.json`/`agent.env`, `system-prompt.md`, NIP-OA `kind:0` profile publishing, and transcript CRUD | Python 3 stdlib only |
 | `docker/refresh-tool-index.mjs` | Installed at `/usr/local/bin/buzz-refresh-tool-index`. Probes enabled binaries in `/tmp/agent-bin`, writes `~/.config/buzz-sandbox/tool-index.md`, and builds `/tmp/buzz-effective-system-prompt.md` | Node.js built-ins only |
 | `docker/alchemy-usage-mcp.mjs` | Installed at `/usr/local/lib/buzz-tools/bin/alchemy-usage-mcp`. Strictly read-only Alchemy Admin Usage MCP server (`GET /v1/usage/summary`, `POST /v1/usage/time-series`) | Node.js built-ins only |
+| `plugins/hivepod/icon.png` | Plugin icon automatically loaded by Buzz 1.x Desktop alongside `manifest.json` (`manifest.json` uses `deny_unknown_fields` and does not accept an `icon` key) | PNG |
 | `plugins/hivepod/manifest.json` | Buzz 1.x Desktop Cordis plugin manifest (`id: "buzz-agent.hivepod"`). Declares `host.processes` (`docker`), `host.commands`, and `host.mcp: true` | JSON |
 | `plugins/hivepod/plugin.js` | Single-file (~5,650-line) zero-import Cordis plugin using `ctx.react`, `ctx.agents`, `ctx.host`, and optional `ctx.reflect.get("ui")`. No build step | ES module |
 | `docs/remote-desktop-agents-plan.md` | Architecture plan for future remote-host `RemoteAgentType` support | Markdown |

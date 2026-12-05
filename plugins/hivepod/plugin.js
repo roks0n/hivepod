@@ -24,6 +24,32 @@ const DEFAULT_EFFORTS = Object.freeze([
   { id: "xhigh", label: "Extra" },
 ]);
 
+const HIVEPOD_ICON_DATA_URL =
+  "data:image/png;base64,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";
+
+function createHivepodIcon(React) {
+  const h = React.createElement;
+  return React.forwardRef(function HivepodIcon(
+    { size = "1em", "aria-hidden": ariaHidden = true, ...props },
+    ref,
+  ) {
+    const dim = typeof size === "number" ? `${size / 16}rem` : size;
+    return h(
+      "svg",
+      {
+        ref,
+        "aria-hidden": ariaHidden,
+        width: dim,
+        height: dim,
+        viewBox: "0 0 48 48",
+        xmlns: "http://www.w3.org/2000/svg",
+        ...props,
+      },
+      h("image", { href: HIVEPOD_ICON_DATA_URL, width: "48", height: "48" }),
+    );
+  });
+}
+
 const RUNTIME_SPECS = Object.freeze([
   {
     key: "antigravity",
@@ -2422,7 +2448,7 @@ class SandboxRuntime {
   }
 }
 
-function registerSandboxHarness(ctx, spec) {
+function registerSandboxHarness(ctx, spec, HivepodIcon) {
   const React = ctx.react;
   const h = React.createElement;
   const runtime = new SandboxRuntime(ctx, spec);
@@ -3505,6 +3531,7 @@ function registerSandboxHarness(ctx, spec) {
     id: spec.typeId,
     title: spec.title,
     description: spec.description,
+    icon: HivepodIcon,
     defaults: () => ({ config: { ...defaultConfigFor(spec) } }),
     carry: (raw) => {
       const cfg = normalizeConfig(spec, raw);
@@ -4198,7 +4225,7 @@ class StandaloneManager {
   }
 }
 
-function registerStandaloneHarness(ctx, runtimesByKey) {
+function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
   const React = ctx.react;
   const h = React.createElement;
   const manager = new StandaloneManager(ctx, runtimesByKey);
@@ -5571,6 +5598,7 @@ function registerStandaloneHarness(ctx, runtimesByKey) {
     title: "Hivepod",
     description:
       "Runs a persistent standalone buzz-acp Docker container (Antigravity, Claude, Codex, OpenCode, Pi, or buzz-agent) that teammates can @mention in shared channels, with persistent ACP activity history.",
+    icon: HivepodIcon,
     defaults: () => ({ config: { ...defaultStandaloneConfig() } }),
     adopt: (carry, raw) => {
       const cfg = normalizeStandaloneConfig(raw);
@@ -5627,9 +5655,10 @@ function registerStandaloneHarness(ctx, runtimesByKey) {
 }
 
 export function apply(ctx) {
+  const HivepodIcon = createHivepodIcon(ctx.react);
   const runtimesByKey = new Map();
   for (const spec of RUNTIME_SPECS) {
-    runtimesByKey.set(spec.key, registerSandboxHarness(ctx, spec));
+    runtimesByKey.set(spec.key, registerSandboxHarness(ctx, spec, HivepodIcon));
   }
-  registerStandaloneHarness(ctx, runtimesByKey);
+  registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon);
 }
