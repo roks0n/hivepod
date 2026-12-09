@@ -7,7 +7,7 @@
 //   - Pi (Sandbox)           -> pi-acp
 // Zero runtime imports — uses ctx.react, ctx.agents, ctx.host, and optional ctx.reflect.get("ui").
 
-export const inject = ["react", "agents", "host"];
+export const inject = ["react", "agents", "host", "settingsCards"];
 
 const STORAGE_PREFIX = "buzz-agent:sandbox:v1:";
 const MAX_TURNS_PER_CONVERSATION = 50;
@@ -3644,13 +3644,188 @@ const RESPOND_TO_OPTIONS = Object.freeze([
   { id: "nobody", label: "Nobody (paused)" },
 ]);
 
+const DEFAULT_LOCAL_IMAGE = "buzz-agent-sandbox:latest";
+const DEFAULT_REMOTE_IMAGE = "ghcr.io/roks0n/hivepod:latest";
+const HOSTS_STORAGE_KEY = `${STORAGE_PREFIX}hosts:v1`;
+const TOOLS_STORAGE_KEY = `${STORAGE_PREFIX}tools:v1`;
+const REG_INTENT_PREFIX = `${STORAGE_PREFIX}standalone:intent:v1:`;
+const REG_INTENT_TTL_MS = 24 * 60 * 60 * 1000;
+
+const LOCAL_HOST = Object.freeze({
+  id: "local",
+  kind: "local",
+  name: "Local Docker",
+  dockerHost: "",
+  defaultImage: DEFAULT_LOCAL_IMAGE,
+  builtin: true,
+});
+
+const RESERVED_TOOL_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "PWD",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "WORKSPACE_DIR",
+  "BUZZ_PRIVATE_KEY",
+  "NOSTR_PRIVATE_KEY",
+  "BUZZ_RELAY_URL",
+  "BUZZ_AUTH_TAG",
+  "BUZZ_ACP_AGENT_OWNER",
+  "BUZZ_ACP_AGENT_COMMAND",
+  "BUZZ_ACP_AGENT_ARGS",
+  "BUZZ_ACP_MCP_COMMAND",
+  "AGENT_RUNTIME",
+  "BUZZ_SANDBOX_PREPARE",
+  "BUZZ_SANDBOX_REAL_ACP_COMMAND",
+  "BUZZ_SANDBOX_REAL_ACP_ARGS",
+  "BUZZ_ACP_TRANSCRIPT_DIR",
+  "BUZZ_ACP_RECORD_TRANSCRIPTS",
+  "BUZZ_TOOL_INDEX_ENABLED",
+  "BUZZ_TOOL_INDEX_REFRESH_SECS",
+  "BUZZ_TOOL_INDEX_FILE",
+  "BUZZ_EFFECTIVE_PROMPT_FILE",
+  "BUZZ_BASE_SYSTEM_PROMPT_FILE",
+  "BUZZ_BASE_SYSTEM_PROMPT_INLINE",
+]);
+
+const TOOL_DEFINITIONS = Object.freeze([
+  {
+    id: "github",
+    title: "GitHub",
+    subtitle: "Enables gh CLI & git HTTPS auth",
+    fields: [
+      { key: "GH_TOKEN", label: "GitHub Token", secret: true, required: true, placeholder: "ghp_... or github_pat_..." },
+      { key: "GIT_USER_NAME", label: "Git User Name (optional)", secret: false, required: false, placeholder: "Hivepod Bot" },
+      { key: "GIT_USER_EMAIL", label: "Git User Email (optional)", secret: false, required: false, placeholder: "bot@example.com" },
+    ],
+  },
+  {
+    id: "sentry",
+    title: "Sentry",
+    subtitle: "Enables sentry-cli & sentry-mcp",
+    fields: [
+      { key: "SENTRY_AUTH_TOKEN", label: "Sentry Auth Token", secret: true, required: true, placeholder: "sntrys_..." },
+      { key: "SENTRY_ORG", label: "Sentry Org Slug (optional)", secret: false, required: false, placeholder: "my-org" },
+      { key: "SENTRY_HOST", label: "Sentry Host (optional)", secret: false, required: false, placeholder: "https://sentry.io" },
+    ],
+  },
+  {
+    id: "grafana",
+    title: "Grafana",
+    subtitle: "Enables mcp-grafana",
+    fields: [
+      { key: "GRAFANA_URL", label: "Grafana URL", secret: false, required: true, placeholder: "https://grafana.example.com" },
+      { key: "GRAFANA_SERVICE_ACCOUNT_TOKEN", label: "Service Account Token", secret: true, required: true, placeholder: "glsa_..." },
+    ],
+  },
+  {
+    id: "aws",
+    title: "AWS",
+    subtitle: "Enables aws CLI",
+    fields: [
+      { key: "AWS_ACCESS_KEY_ID", label: "Access Key ID", secret: false, required: true, placeholder: "AKIA..." },
+      { key: "AWS_SECRET_ACCESS_KEY", label: "Secret Access Key", secret: true, required: true, placeholder: "••••••••" },
+      { key: "AWS_DEFAULT_REGION", label: "Default Region (optional)", secret: false, required: false, placeholder: "us-east-1" },
+      { key: "AWS_SESSION_TOKEN", label: "Session Token (optional)", secret: true, required: false, placeholder: "" },
+    ],
+  },
+  {
+    id: "alchemy",
+    title: "Alchemy Usage",
+    subtitle: "Enables read-only alchemy-usage-mcp",
+    fields: [
+      { key: "ALCHEMY_ACCESS_KEY", label: "Alchemy Access Key", secret: true, required: true, placeholder: "••••••••" },
+    ],
+  },
+  {
+    id: "llm",
+    title: "Model API Keys",
+    subtitle: "For built-in buzz-agent, OpenCode, or Pi",
+    fields: [
+      { key: "ANTHROPIC_API_KEY", label: "Anthropic API Key", secret: true, required: false, placeholder: "sk-ant-..." },
+      { key: "OPENAI_API_KEY", label: "OpenAI API Key", secret: true, required: false, placeholder: "sk-..." },
+      { key: "OPENROUTER_API_KEY", label: "OpenRouter API Key", secret: true, required: false, placeholder: "sk-or-..." },
+      { key: "GEMINI_API_KEY", label: "Gemini API Key", secret: true, required: false, placeholder: "AIza..." },
+    ],
+  },
+  {
+    id: "custom",
+    title: "Custom Variables",
+    subtitle: "Any extra KEY=VALUE pairs injected into tools.env",
+    freeform: true,
+    fields: [],
+  },
+]);
+
+const KEY_TO_TOOL_ID = (() => {
+  const map = new Map();
+  for (const def of TOOL_DEFINITIONS) {
+    for (const f of def.fields) {
+      map.set(f.key, def.id);
+    }
+  }
+  return map;
+})();
+
+function normalizeDockerHost(raw) {
+  const s = asString(raw).trim();
+  if (!s) return "";
+  if (/[\s\r\n\0]/.test(s) || s.startsWith("-")) {
+    throw new Error("Invalid Docker host: must not contain spaces or start with '-'.");
+  }
+  if (/^(ssh|tcp|unix|npipe):\/\//i.test(s)) {
+    return s;
+  }
+  if (/^[A-Za-z0-9._@:\-\[\]]+$/.test(s)) {
+    return `ssh://${s}`;
+  }
+  throw new Error("Enter an SSH host alias (e.g. slopworks), user@host, or ssh://user@host.");
+}
+
+function parseEnvText(text) {
+  const entries = {};
+  for (const rawLine of asString(text).split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (/^export\s+/.test(line)) line = line.replace(/^export\s+/, "").trim();
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || RESERVED_TOOL_ENV_KEYS.has(key)) continue;
+    if (
+      val.length >= 2 &&
+      ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (val) entries[key] = val;
+  }
+  return entries;
+}
+
+function serializeEnvEntries(entries) {
+  const keys = Object.keys(entries || {})
+    .filter((k) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && !RESERVED_TOOL_ENV_KEYS.has(k))
+    .sort();
+  const lines = [];
+  for (const key of keys) {
+    const val = asString(entries[key]).replace(/[\r\n]+/g, " ").trim();
+    if (val) lines.push(`${key}=${val}`);
+  }
+  return lines.join("\n");
+}
+
 function standaloneSpecFor(runtimeKey) {
   return RUNTIME_SPECS.find((s) => s.key === runtimeKey) || null;
 }
 
-function defaultStandaloneConfig(runtimeKey = "antigravity") {
+function defaultStandaloneConfig(runtimeKey = "antigravity", host = LOCAL_HOST) {
   const spec = standaloneSpecFor(runtimeKey);
   return Object.freeze({
+    hostId: host?.id || "local",
     runtime: STANDALONE_RUNTIMES.some((r) => r.key === runtimeKey) ? runtimeKey : "antigravity",
     model: "",
     effort: "",
@@ -3658,7 +3833,8 @@ function defaultStandaloneConfig(runtimeKey = "antigravity") {
     scope: "thread",
     respondTo: "anyone",
     allowlist: "",
-    image: "buzz-agent-sandbox:latest",
+    enabledTools: [],
+    image: host?.defaultImage || DEFAULT_LOCAL_IMAGE,
     authVolume: spec?.defaultAuthVolume || "",
     envFile: "",
     memoryLimit: "4g",
@@ -3674,6 +3850,8 @@ function normalizeStandaloneConfig(raw) {
       ? input.runtime.trim().toLowerCase()
       : "antigravity";
   const defaults = defaultStandaloneConfig(runtimeKey);
+  const hostId =
+    typeof input.hostId === "string" && input.hostId.trim() ? input.hostId.trim() : "local";
   const scope = input.scope === "channel" ? "channel" : "thread";
   const respondToRaw = typeof input.respondTo === "string" ? input.respondTo.trim().toLowerCase() : "";
   const respondTo = RESPOND_TO_OPTIONS.some((o) => o.id === respondToRaw)
@@ -3684,7 +3862,11 @@ function normalizeStandaloneConfig(raw) {
     : typeof input.allowlist === "string"
       ? input.allowlist
       : defaults.allowlist;
+  const enabledTools = Array.isArray(input.enabledTools)
+    ? [...new Set(input.enabledTools.map((s) => String(s || "").trim()).filter(Boolean))]
+    : [];
   return {
+    hostId,
     runtime: runtimeKey,
     model: typeof input.model === "string" ? input.model.trim() : defaults.model,
     effort: typeof input.effort === "string" ? input.effort.trim() : defaults.effort,
@@ -3693,6 +3875,7 @@ function normalizeStandaloneConfig(raw) {
     scope,
     respondTo,
     allowlist,
+    enabledTools,
     image:
       typeof input.image === "string" && input.image.trim()
         ? input.image.trim()
@@ -3716,6 +3899,226 @@ function normalizeStandaloneConfig(raw) {
   };
 }
 
+function parseDaemonConnectInput(rawInput, fallbackCode = "") {
+  const raw = asString(rawInput).trim();
+  if (!raw) throw new Error("Paste a hivepod:// pairing link or daemon host URL.");
+  let code = asString(fallbackCode).trim();
+  let normalized = raw;
+  if (/^hivepod:\/\//i.test(normalized)) {
+    normalized = normalized.replace(/^hivepod:\/\//i, "https://");
+  } else if (!/^(https?|wss?):\/\//i.test(normalized)) {
+    const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(?::|$)/i.test(normalized);
+    normalized = `${isLocal ? "http" : "https"}://${normalized}`;
+  }
+  let u;
+  try {
+    u = new URL(normalized);
+  } catch {
+    throw new Error("Invalid daemon URL or hivepod:// pairing link.");
+  }
+  if (!code) {
+    code = asString(u.searchParams.get("code") || "").trim();
+  }
+  const wsProto = u.protocol === "http:" || u.protocol === "ws:" ? "ws:" : "wss:";
+  const wsPath = u.pathname && u.pathname !== "/" ? u.pathname : "/ws";
+  const wsUrl = `${wsProto}//${u.host}${wsPath}`;
+  return {
+    wsUrl,
+    displayHost: u.host,
+    code,
+  };
+}
+
+class DaemonClient {
+  constructor(wsUrl, token = "", { onUserUpdate } = {}) {
+    this.wsUrl = wsUrl;
+    this.token = token;
+    this.onUserUpdate = onUserUpdate;
+    this.ws = null;
+    this.connecting = null;
+    this.authenticated = false;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.eventListeners = new Set();
+  }
+
+  onEvent(fn) {
+    this.eventListeners.add(fn);
+    return () => this.eventListeners.delete(fn);
+  }
+
+  close() {
+    this.authenticated = false;
+    const ws = this.ws;
+    this.ws = null;
+    this.connecting = null;
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error("Daemon connection closed."));
+    }
+    this.pending.clear();
+    if (ws) {
+      try {
+        ws.close();
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+
+  async _ensureOpen({ resume = true } = {}) {
+    if (this.ws && this.ws.readyState === 1 && (!resume || this.authenticated || !this.token)) {
+      return this.ws;
+    }
+    if (this.connecting) return this.connecting;
+    if (typeof WebSocket === "undefined") {
+      throw new Error("WebSocket support is unavailable in this environment.");
+    }
+    this.connecting = new Promise((resolve, reject) => {
+      const ws = new WebSocket(this.wsUrl);
+      const timer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {
+          // Ignore.
+        }
+        this.connecting = null;
+        reject(new Error(`Timed out connecting to ${this.wsUrl}`));
+      }, 12_000);
+
+      ws.onopen = async () => {
+        clearTimeout(timer);
+        this.ws = ws;
+        this.authenticated = false;
+        this.connecting = null;
+        if (resume && this.token) {
+          try {
+            const res = await this._rawRpc(ws, "auth.resume", { token: this.token }, 12_000);
+            this.authenticated = true;
+            if (res?.user) this.onUserUpdate?.(res.user, res.server);
+          } catch (err) {
+            this.close();
+            reject(err);
+            return;
+          }
+        }
+        resolve(ws);
+      };
+
+      ws.onerror = () => {
+        clearTimeout(timer);
+        if (this.connecting) {
+          this.connecting = null;
+          reject(new Error(`Could not connect to Hivepod daemon at ${this.wsUrl}`));
+        }
+      };
+
+      ws.onclose = () => {
+        clearTimeout(timer);
+        if (this.ws === ws) {
+          this.ws = null;
+          this.authenticated = false;
+        }
+        for (const [id, entry] of [...this.pending.entries()]) {
+          if (entry.ws === ws) {
+            clearTimeout(entry.timer);
+            this.pending.delete(id);
+            entry.reject(new Error("Connection to Hivepod daemon closed."));
+          }
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        let msg;
+        try {
+          msg = JSON.parse(asString(ev.data));
+        } catch {
+          return;
+        }
+        if (msg?.event) {
+          for (const fn of [...this.eventListeners]) {
+            try {
+              fn(msg.event, msg.data);
+            } catch {
+              // Ignore listener errors.
+            }
+          }
+          return;
+        }
+        const entry = this.pending.get(msg?.id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.pending.delete(msg.id);
+        if (msg.error) {
+          const err = new Error(msg.error.message || "Daemon request failed.");
+          err.rpcCode = msg.error.code;
+          entry.reject(err);
+        } else {
+          entry.resolve(msg.result);
+        }
+      };
+    });
+    return this.connecting;
+  }
+
+  _rawRpc(ws, method, params, timeoutMs = 30_000, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("Operation cancelled."));
+        return;
+      }
+      const id = this.nextId++;
+      const onAbort = () => {
+        const entry = this.pending.get(id);
+        if (entry) {
+          clearTimeout(entry.timer);
+          this.pending.delete(id);
+          reject(new Error("Operation cancelled."));
+        }
+      };
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        signal?.removeEventListener("abort", onAbort);
+        reject(new Error(`Daemon RPC '${method}' timed out.`));
+      }, timeoutMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, {
+        ws,
+        timer,
+        resolve: (val) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(val);
+        },
+        reject: (err) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      });
+      try {
+        ws.send(JSON.stringify({ id, method, params: params || {} }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        signal?.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    });
+  }
+
+  async redeem(code, deviceName = "Buzz Desktop") {
+    const ws = await this._ensureOpen({ resume: false });
+    const res = await this._rawRpc(ws, "auth.redeem", { code, deviceName }, 15_000);
+    this.token = res.token;
+    this.authenticated = true;
+    return res;
+  }
+
+  async rpc(method, params = {}, { timeoutMs = 45_000, signal } = {}) {
+    const ws = await this._ensureOpen({ resume: true });
+    return this._rawRpc(ws, method, params, timeoutMs, signal);
+  }
+}
+
 class StandaloneManager {
   constructor(ctx, runtimesByKey) {
     this.ctx = ctx;
@@ -3723,6 +4126,413 @@ class StandaloneManager {
     this.runtimesByKey = runtimesByKey;
     this.listeners = new Set();
     this.summaryCache = readStorage(`${STORAGE_PREFIX}standalone:summaries`, {}) || {};
+    this.customHosts = this._loadCustomHosts();
+    this.toolsConfig = this._loadToolsConfig();
+    this.daemonClients = new Map();
+    this.activeLogins = new Set();
+    this.loginSeq = 1;
+    ctx.effect?.(() => () => {
+      for (const client of this.daemonClients.values()) client.close();
+      this.daemonClients.clear();
+    });
+  }
+
+  _loadCustomHosts() {
+    const raw = readStorage(HOSTS_STORAGE_KEY, []);
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    const seen = new Set(["local"]);
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const id = asString(item.id).trim();
+      const name = asString(item.name).trim();
+      if (!id || !name || seen.has(id)) continue;
+      if (item.kind === "daemon") {
+        const wsUrl = asString(item.wsUrl).trim();
+        const token = asString(item.token).trim();
+        if (!wsUrl || !token) continue;
+        seen.add(id);
+        out.push({
+          id,
+          kind: "daemon",
+          name,
+          wsUrl,
+          displayHost: asString(item.displayHost).trim() || wsUrl,
+          token,
+          user: item.user && typeof item.user === "object" ? item.user : null,
+          defaultImage: asString(item.defaultImage).trim() || DEFAULT_REMOTE_IMAGE,
+          builtin: false,
+        });
+        continue;
+      }
+      try {
+        const dockerHost = normalizeDockerHost(item.dockerHost);
+        if (!dockerHost) continue;
+        seen.add(id);
+        out.push({
+          id,
+          kind: "ssh",
+          name,
+          dockerHost,
+          defaultImage: asString(item.defaultImage).trim() || DEFAULT_REMOTE_IMAGE,
+          builtin: false,
+        });
+      } catch {
+        // Ignore corrupted entry.
+      }
+    }
+    return out;
+  }
+
+  _saveCustomHosts() {
+    writeStorage(
+      HOSTS_STORAGE_KEY,
+      this.customHosts.map((h) =>
+        h.kind === "daemon"
+          ? {
+              id: h.id,
+              kind: "daemon",
+              name: h.name,
+              wsUrl: h.wsUrl,
+              displayHost: h.displayHost,
+              token: h.token,
+              user: h.user,
+              defaultImage: h.defaultImage,
+            }
+          : {
+              id: h.id,
+              kind: "ssh",
+              name: h.name,
+              dockerHost: h.dockerHost,
+              defaultImage: h.defaultImage,
+            },
+      ),
+    );
+    this.notify();
+  }
+
+  getDaemonClient(hostOrId) {
+    const host = typeof hostOrId === "string" ? this.getHost(hostOrId) : hostOrId;
+    if (!host || host.kind !== "daemon") return null;
+    let client = this.daemonClients.get(host.id);
+    if (!client || client.wsUrl !== host.wsUrl || client.token !== host.token) {
+      if (client) client.close();
+      client = new DaemonClient(host.wsUrl, host.token, {
+        onUserUpdate: (user, server) => {
+          const target = this.customHosts.find((h) => h.id === host.id);
+          if (!target) return;
+          let changed = false;
+          if (user && JSON.stringify(target.user) !== JSON.stringify(user)) {
+            target.user = user;
+            changed = true;
+          }
+          if (server?.defaultImage && target.defaultImage !== server.defaultImage) {
+            target.defaultImage = server.defaultImage;
+            changed = true;
+          }
+          if (changed) this._saveCustomHosts();
+        },
+      });
+      this.daemonClients.set(host.id, client);
+    }
+    return client;
+  }
+
+  async connectDaemonHost({ connectInput, code = "", name = "" }) {
+    const parsed = parseDaemonConnectInput(connectInput, code);
+    if (!parsed.code) {
+      throw new Error("Enter the one-time pairing code (or paste the full hivepod://... link).");
+    }
+    const client = new DaemonClient(parsed.wsUrl, "");
+    let res;
+    try {
+      res = await client.redeem(parsed.code, "Buzz Desktop");
+    } catch (err) {
+      client.close();
+      throw err;
+    }
+    const cleanName =
+      asString(name).trim() ||
+      asString(res.server?.name).trim() ||
+      parsed.displayHost.split(".")[0] ||
+      "Hivepod";
+    const slug = safeSlug(`daemon-${parsed.displayHost}`, 24);
+    const id = slug === "local" ? `daemon-${shortHash(parsed.wsUrl).slice(0, 6)}` : slug;
+    const entry = {
+      id,
+      kind: "daemon",
+      name: cleanName,
+      wsUrl: parsed.wsUrl,
+      displayHost: parsed.displayHost,
+      token: res.token,
+      user: res.user,
+      defaultImage: asString(res.server?.defaultImage).trim() || DEFAULT_REMOTE_IMAGE,
+      builtin: false,
+    };
+    const idx = this.customHosts.findIndex((h) => h.id === id || h.wsUrl === parsed.wsUrl);
+    if (idx >= 0) {
+      const oldId = this.customHosts[idx].id;
+      this.daemonClients.get(oldId)?.close();
+      this.daemonClients.delete(oldId);
+      entry.id = oldId;
+      this.customHosts[idx] = entry;
+    } else {
+      this.customHosts.push(entry);
+    }
+    this.daemonClients.set(entry.id, client);
+    this._saveCustomHosts();
+    return entry;
+  }
+
+  async disconnectDaemonHost(hostId) {
+    const host = this.getHost(hostId);
+    if (host.kind === "daemon") {
+      const client = this.daemonClients.get(host.id);
+      if (client) {
+        await client.rpc("auth.logout", {}, { timeoutMs: 5_000 }).catch(() => undefined);
+        client.close();
+        this.daemonClients.delete(host.id);
+      }
+    }
+    this.removeHost(hostId);
+  }
+
+  _loadToolsConfig() {
+    const raw = readStorage(TOOLS_STORAGE_KEY, {});
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out = {};
+    for (const [toolId, entries] of Object.entries(raw)) {
+      if (!entries || typeof entries !== "object" || Array.isArray(entries)) continue;
+      const clean = {};
+      for (const [k, v] of Object.entries(entries)) {
+        const key = asString(k).trim();
+        const val = asString(v).replace(/[\r\n]+/g, " ").trim();
+        if (key && val && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !RESERVED_TOOL_ENV_KEYS.has(key)) {
+          clean[key] = val;
+        }
+      }
+      if (Object.keys(clean).length) out[toolId] = clean;
+    }
+    return out;
+  }
+
+  _saveToolsConfig() {
+    writeStorage(TOOLS_STORAGE_KEY, this.toolsConfig);
+    this.notify();
+  }
+
+  listHosts() {
+    return [LOCAL_HOST, ...this.customHosts];
+  }
+
+  getHost(hostId) {
+    const id = asString(hostId).trim() || "local";
+    if (id === "local") return LOCAL_HOST;
+    return this.customHosts.find((h) => h.id === id) || LOCAL_HOST;
+  }
+
+  upsertHost({ id, name, dockerHost, defaultImage }) {
+    const cleanName = asString(name).trim();
+    if (!cleanName) throw new Error("Enter a display name for this host (e.g. slopworks).");
+    const cleanEndpoint = normalizeDockerHost(dockerHost);
+    if (!cleanEndpoint) throw new Error("Enter an SSH host target (e.g. slopworks or user@host).");
+    const cleanImage = asString(defaultImage).trim() || DEFAULT_REMOTE_IMAGE;
+    const slug = safeSlug(id || cleanName, 24);
+    const targetId = slug === "local" ? `remote-${shortHash(cleanEndpoint).slice(0, 6)}` : slug;
+    const entry = {
+      id: targetId,
+      kind: "ssh",
+      name: cleanName,
+      dockerHost: cleanEndpoint,
+      defaultImage: cleanImage,
+      builtin: false,
+    };
+    const idx = this.customHosts.findIndex((h) => h.id === targetId);
+    if (idx >= 0) {
+      this.customHosts[idx] = entry;
+    } else {
+      this.customHosts.push(entry);
+    }
+    this._saveCustomHosts();
+    return entry;
+  }
+
+  removeHost(hostId) {
+    if (!hostId || hostId === "local") return;
+    const client = this.daemonClients.get(hostId);
+    if (client) {
+      client.close();
+      this.daemonClients.delete(hostId);
+    }
+    const next = this.customHosts.filter((h) => h.id !== hostId);
+    if (next.length !== this.customHosts.length) {
+      this.customHosts = next;
+      this._saveCustomHosts();
+    }
+  }
+
+  async getToolsSummaryForHost(hostId = "local", signal) {
+    const host = this.getHost(hostId);
+    if (host.kind === "daemon") {
+      const res = await this.getDaemonClient(host).rpc("tools.summary", {}, { timeoutMs: 12_000, signal });
+      return Array.isArray(res?.tools) ? res.tools : [];
+    }
+    return TOOL_DEFINITIONS.map((def) => {
+      const entries = this.toolsConfig[def.id] || {};
+      const keys = Object.keys(entries).sort();
+      return {
+        id: def.id,
+        title: def.title,
+        subtitle: def.subtitle,
+        configured: this.isToolConfigured(def.id),
+        keyCount: keys.length,
+        keys,
+      };
+    });
+  }
+
+  async daemonGetTools(hostId, signal) {
+    const client = this.getDaemonClient(hostId);
+    if (!client) throw new Error("Not a Hivepod daemon host.");
+    return client.rpc("tools.get", {}, { timeoutMs: 12_000, signal });
+  }
+
+  async daemonSetTool(hostId, toolId, entries, signal) {
+    const client = this.getDaemonClient(hostId);
+    if (!client) throw new Error("Not a Hivepod daemon host.");
+    const res = await client.rpc("tools.set", { toolId, entries }, { timeoutMs: 12_000, signal });
+    this.notify();
+    return res;
+  }
+
+  async daemonClearTool(hostId, toolId, signal) {
+    const client = this.getDaemonClient(hostId);
+    if (!client) throw new Error("Not a Hivepod daemon host.");
+    const res = await client.rpc("tools.clear", { toolId }, { timeoutMs: 12_000, signal });
+    this.notify();
+    return res;
+  }
+
+  async daemonImportEnv(hostId, text, signal) {
+    const client = this.getDaemonClient(hostId);
+    if (!client) throw new Error("Not a Hivepod daemon host.");
+    const res = await client.rpc("tools.importEnv", { text }, { timeoutMs: 12_000, signal });
+    this.notify();
+    return res;
+  }
+
+  async daemonListUsers(hostId, signal) {
+    const client = this.getDaemonClient(hostId);
+    if (!client) throw new Error("Not a Hivepod daemon host.");
+    return client.rpc("users.list", {}, { timeoutMs: 12_000, signal });
+  }
+
+  async daemonUpsertUser(hostId, payload, signal) {
+    const client = this.getDaemonClient(hostId);
+    if (!client) throw new Error("Not a Hivepod daemon host.");
+    return client.rpc("users.upsert", payload, { timeoutMs: 12_000, signal });
+  }
+
+  async daemonRemoveUser(hostId, pubkey, signal) {
+    const client = this.getDaemonClient(hostId);
+    if (!client) throw new Error("Not a Hivepod daemon host.");
+    return client.rpc("users.remove", { pubkey }, { timeoutMs: 12_000, signal });
+  }
+
+  async daemonCreateInvite(hostId, payload, signal) {
+    const client = this.getDaemonClient(hostId);
+    if (!client) throw new Error("Not a Hivepod daemon host.");
+    return client.rpc("users.createInvite", payload, { timeoutMs: 12_000, signal });
+  }
+
+  async daemonRevokeInvite(hostId, id, signal) {
+    const client = this.getDaemonClient(hostId);
+    if (!client) throw new Error("Not a Hivepod daemon host.");
+    return client.rpc("users.revokeInvite", { id }, { timeoutMs: 12_000, signal });
+  }
+
+  resolveDockerHost(hostIdOrEndpoint) {
+    const raw = asString(hostIdOrEndpoint).trim();
+    if (!raw || raw === "local") return "";
+    if (/^(ssh|tcp|unix|npipe):\/\//i.test(raw)) return normalizeDockerHost(raw);
+    const found = this.customHosts.find((h) => h.id === raw);
+    return found ? found.dockerHost : "";
+  }
+
+  getToolsConfig() {
+    return this.toolsConfig;
+  }
+
+  getToolEntries(toolId) {
+    return { ...(this.toolsConfig[toolId] || {}) };
+  }
+
+  setToolEntries(toolId, rawEntries) {
+    const clean = {};
+    for (const [k, v] of Object.entries(rawEntries || {})) {
+      const key = asString(k).trim();
+      const val = asString(v).replace(/[\r\n]+/g, " ").trim();
+      if (key && val && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !RESERVED_TOOL_ENV_KEYS.has(key)) {
+        clean[key] = val;
+      }
+    }
+    if (Object.keys(clean).length) {
+      this.toolsConfig[toolId] = clean;
+    } else {
+      delete this.toolsConfig[toolId];
+    }
+    this._saveToolsConfig();
+  }
+
+  clearTool(toolId) {
+    if (toolId in this.toolsConfig) {
+      delete this.toolsConfig[toolId];
+      this._saveToolsConfig();
+    }
+  }
+
+  isToolConfigured(toolId) {
+    const entries = this.toolsConfig[toolId];
+    if (!entries || !Object.keys(entries).length) return false;
+    const def = TOOL_DEFINITIONS.find((d) => d.id === toolId);
+    if (!def) return Object.keys(entries).length > 0;
+    const required = def.fields.filter((f) => f.required);
+    if (!required.length) return Object.keys(entries).length > 0;
+    return required.every((f) => Boolean(asString(entries[f.key]).trim()));
+  }
+
+  configuredToolIds() {
+    return TOOL_DEFINITIONS.map((d) => d.id).filter((id) => this.isToolConfigured(id));
+  }
+
+  importEnvSnippet(text) {
+    const parsed = parseEnvText(text);
+    const touchedTools = new Set();
+    let importedCount = 0;
+    for (const [key, val] of Object.entries(parsed)) {
+      const toolId = KEY_TO_TOOL_ID.get(key) || "custom";
+      const cur = { ...(this.toolsConfig[toolId] || {}) };
+      cur[key] = val;
+      this.toolsConfig[toolId] = cur;
+      touchedTools.add(toolId);
+      importedCount += 1;
+    }
+    if (importedCount > 0) {
+      this._saveToolsConfig();
+    }
+    return { importedCount, toolIds: [...touchedTools] };
+  }
+
+  compileToolsEntries(enabledTools) {
+    const merged = {};
+    for (const toolId of enabledTools || []) {
+      const entries = this.toolsConfig[toolId];
+      if (!entries) continue;
+      for (const [k, v] of Object.entries(entries)) {
+        if (v) merged[k] = v;
+      }
+    }
+    return merged;
   }
 
   subscribe(listener) {
@@ -3750,15 +4560,21 @@ class StandaloneManager {
     };
   }
 
-  cacheSummary(pubkey, meta) {
+  cacheSummary(pubkey, meta, hostIdOverride) {
     if (!pubkey || !meta) return;
+    const existingHostId = this.summaryCache[pubkey]?.hostId;
+    const hostId = asString(hostIdOverride || meta.hostId || existingHostId || "local").trim() || "local";
+    const host = this.getHost(hostId);
     this.summaryCache[pubkey] = {
+      hostId: host.id,
+      dockerHost: host.dockerHost,
       runtime: meta.runtime || "antigravity",
       model: meta.model || "",
       effort: meta.effort || "",
       respondTo: meta.respondTo || "anyone",
-      image: meta.image || "buzz-agent-sandbox:latest",
+      image: meta.image || host.defaultImage || DEFAULT_LOCAL_IMAGE,
       envFile: meta.envFile || "",
+      enabledTools: Array.isArray(meta.enabledTools) ? meta.enabledTools : [],
       memoryLimit: meta.memoryLimit || "4g",
       cpuLimit: meta.cpuLimit || "2",
     };
@@ -3777,26 +4593,88 @@ class StandaloneManager {
     return this.summaryCache[pubkey] || null;
   }
 
-  defaultImageFor(pubkey) {
-    return this.summaryCache[pubkey]?.image || "buzz-agent-sandbox:latest";
+  hostForPubkey(pubkey) {
+    const cached = this.summaryCache[pubkey];
+    if (cached?.hostId) {
+      const found = this.listHosts().find((h) => h.id === cached.hostId);
+      if (found) return found;
+      if (cached.dockerHost) {
+        return {
+          id: cached.hostId,
+          name: cached.hostId,
+          dockerHost: cached.dockerHost,
+          defaultImage: cached.image || DEFAULT_REMOTE_IMAGE,
+          builtin: false,
+        };
+      }
+    }
+    return LOCAL_HOST;
   }
 
-  async execDocker(args, { stdin, timeoutMs = 30_000, signal } = {}) {
+  async discoverHostForPubkey(pubkey, signal) {
+    if (this.summaryCache[pubkey]?.hostId) {
+      return this.hostForPubkey(pubkey);
+    }
+    const { containerName, homeVol } = this.namesFor(pubkey);
+    for (const host of this.listHosts()) {
+      if (host.kind === "daemon") {
+        const res = await this.getDaemonClient(host)
+          .rpc("agents.list", {}, { timeoutMs: 8_000, signal })
+          .catch(() => null);
+        if (res?.agents?.some((a) => a.pubkey === pubkey)) {
+          this.cacheSummary(pubkey, { hostId: host.id, image: host.defaultImage }, host.id);
+          return host;
+        }
+        continue;
+      }
+      const res = await this.execDocker(["inspect", "--format", "{{.Id}}", containerName], {
+        dockerHost: host.dockerHost,
+        timeoutMs: 6_000,
+        signal,
+      }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+      if (res.code === 0 && res.stdout.trim()) {
+        this.cacheSummary(pubkey, { hostId: host.id, image: host.defaultImage }, host.id);
+        return host;
+      }
+      const volRes = await this.execDocker(["volume", "inspect", "--format", "{{.Name}}", homeVol], {
+        dockerHost: host.dockerHost,
+        timeoutMs: 6_000,
+        signal,
+      }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+      if (volRes.code === 0 && volRes.stdout.trim()) {
+        this.cacheSummary(pubkey, { hostId: host.id, image: host.defaultImage }, host.id);
+        return host;
+      }
+    }
+    return LOCAL_HOST;
+  }
+
+  defaultImageFor(pubkey, hostId) {
+    if (this.summaryCache[pubkey]?.image) return this.summaryCache[pubkey].image;
+    return this.getHost(hostId).defaultImage || DEFAULT_LOCAL_IMAGE;
+  }
+
+  async execDocker(args, { dockerHost = "", stdin, timeoutMs = 30_000, signal, onOutput } = {}) {
     if (!this.host.spawn) {
       throw new Error("Hivepod requires Buzz Desktop host process support.");
     }
     if (signal?.aborted) {
       throw new Error("Operation cancelled.");
     }
+    const fullArgs = dockerHost ? ["-H", dockerHost, ...args] : args;
     let stdout = "";
     let stderr = "";
     const proc = await this.host.spawn("docker", {
-      args,
+      args: fullArgs,
       onStdout: (chunk) => {
-        stdout += asString(chunk);
+        const txt = asString(chunk);
+        stdout += txt;
+        onOutput?.(txt);
       },
       onStderr: (chunk) => {
-        stderr += asString(chunk);
+        const txt = asString(chunk);
+        stderr += txt;
+        onOutput?.(txt);
       },
     });
     const onAbort = () => {
@@ -3818,23 +4696,482 @@ class StandaloneManager {
     }
   }
 
-  async listDockerVolumes() {
-    if (!this.host.runCommand) return [];
-    const raw = await this.host.runCommand("docker-volumes");
-    if (!raw) return [];
-    return raw
+  async listDockerVolumes(hostId = "local", signal) {
+    const host = this.getHost(hostId);
+    if (host.kind === "daemon") {
+      const st = await this.getDaemonClient(host)
+        .rpc("system.status", {}, { timeoutMs: 12_000, signal })
+        .catch(() => null);
+      return Array.isArray(st?.volumes) ? st.volumes : [];
+    }
+    const dockerHost = this.resolveDockerHost(hostId);
+    if (!dockerHost && this.host.runCommand) {
+      const raw = await this.host.runCommand("docker-volumes");
+      if (!raw) return [];
+      return raw
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    const res = await this.execDocker(["volume", "ls", "--format", "{{.Name}}"], {
+      dockerHost,
+      timeoutMs: 12_000,
+      signal,
+    }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+    if (res.code !== 0) return [];
+    return res.stdout
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter(Boolean);
   }
 
-  async checkDockerStatus() {
-    const anyRt = this.runtimesByKey.values().next().value;
-    if (anyRt) return anyRt.checkDockerStatus();
-    return { ok: false, version: null, images: [], volumes: [] };
+  async checkDockerStatus(hostId = "local", signal) {
+    const host = this.getHost(hostId);
+    if (host.kind === "daemon") {
+      try {
+        return await this.getDaemonClient(host).rpc("system.status", {}, { timeoutMs: 12_000, signal });
+      } catch (err) {
+        return { ok: false, version: null, images: [], volumes: [], error: errorMessage(err) };
+      }
+    }
+    const dockerHost = this.resolveDockerHost(hostId);
+    if (!dockerHost) {
+      const anyRt = this.runtimesByKey.values().next().value;
+      if (anyRt) return anyRt.checkDockerStatus();
+    }
+    const [verRes, imgRes, volRes] = await Promise.all([
+      this.execDocker(["version", "--format", "{{.Server.Version}}"], {
+        dockerHost,
+        timeoutMs: 12_000,
+        signal,
+      }).catch((err) => ({ code: 1, stdout: "", stderr: errorMessage(err) })),
+      this.execDocker(["images", "--format", "{{.Repository}}:{{.Tag}}"], {
+        dockerHost,
+        timeoutMs: 12_000,
+        signal,
+      }).catch(() => ({ code: 1, stdout: "", stderr: "" })),
+      this.execDocker(["volume", "ls", "--format", "{{.Name}}"], {
+        dockerHost,
+        timeoutMs: 12_000,
+        signal,
+      }).catch(() => ({ code: 1, stdout: "", stderr: "" })),
+    ]);
+    const version = verRes.code === 0 ? verRes.stdout.trim() : null;
+    const images =
+      imgRes.code === 0
+        ? imgRes.stdout
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter((s) => s && s !== "<none>:<none>")
+        : [];
+    const volumes =
+      volRes.code === 0
+        ? volRes.stdout
+            .split(/\r?\n/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+    return {
+      ok: Boolean(version),
+      version,
+      images,
+      volumes,
+      error: verRes.code !== 0 ? verRes.stderr.trim() || `Docker unreachable on ${dockerHost || "local"}` : "",
+    };
   }
 
-  async ensureVolumesSeeded(pubkey, cfg, signal) {
+  async pullImage(image, hostId = "local", { onProgress, signal } = {}) {
+    const host = this.getHost(hostId);
+    if (host.kind === "daemon") {
+      const client = this.getDaemonClient(host);
+      const stop = onProgress
+        ? client.onEvent((event, data) => {
+            if (event === "pull.progress" && data?.chunk) onProgress(asString(data.chunk));
+          })
+        : () => {};
+      try {
+        await client.rpc("system.pullImage", { image: asString(image).trim() || host.defaultImage }, {
+          timeoutMs: 10 * 60_000,
+          signal,
+        });
+        return true;
+      } finally {
+        stop();
+      }
+    }
+    const dockerHost = this.resolveDockerHost(hostId);
+    const cleanImage = asString(image).trim();
+    if (!cleanImage) throw new Error("Image name is required.");
+    const res = await this.execDocker(["pull", cleanImage], {
+      dockerHost,
+      timeoutMs: 10 * 60_000,
+      signal,
+      onOutput: onProgress,
+    });
+    if (res.code !== 0) {
+      throw new Error(
+        `Failed to pull ${cleanImage}${dockerHost ? ` on ${dockerHost}` : ""}: ${res.stderr.trim() || res.stdout.trim() || `exit ${res.code}`}`,
+      );
+    }
+    return true;
+  }
+
+  async ensureImagePresent(image, hostId = "local", { autoPull = true, signal } = {}) {
+    const dockerHost = this.resolveDockerHost(hostId);
+    const cleanImage = asString(image).trim() || this.getHost(hostId).defaultImage || DEFAULT_LOCAL_IMAGE;
+    const inspect = await this.execDocker(["image", "inspect", "--format", "{{.Id}}", cleanImage], {
+      dockerHost,
+      timeoutMs: 12_000,
+      signal,
+    });
+    if (inspect.code === 0 && inspect.stdout.trim()) return cleanImage;
+    if (autoPull && cleanImage.includes("/")) {
+      await this.pullImage(cleanImage, hostId, { signal });
+      return cleanImage;
+    }
+    throw new Error(
+      dockerHost
+        ? `Image '${cleanImage}' is not present on ${dockerHost}. Pull a registry image (e.g. ${DEFAULT_REMOTE_IMAGE}) in Settings → Plugins → Hivepod → Hosts, or build '${cleanImage}' on that server.`
+        : `Image '${cleanImage}' is not built locally yet. Run './buzzctl build' or pull '${DEFAULT_REMOTE_IMAGE}'.`,
+    );
+  }
+
+  async listStandaloneContainers(hostId = "local", signal) {
+    const host = this.getHost(hostId);
+    if (host.kind === "daemon") {
+      const res = await this.getDaemonClient(host).rpc("agents.list", {}, { timeoutMs: 12_000, signal });
+      return (Array.isArray(res?.agents) ? res.agents : []).map((row) => ({
+        ...row,
+        hostId: host.id,
+      }));
+    }
+    const dockerHost = this.resolveDockerHost(hostId);
+    const fmt =
+      '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "buzz.agent.pubkey"}}\t{{.Label "buzz.agent.name"}}\t{{.Label "buzz.agent.runtime"}}\t{{.Image}}';
+    const res = await this.execDocker(
+      ["ps", "-a", "--filter", "label=buzz.agent.standalone=true", "--format", fmt],
+      { dockerHost, timeoutMs: 12_000, signal },
+    );
+    if (res.code !== 0) {
+      throw new Error(res.stderr.trim() || `Could not list containers on ${dockerHost || "local"}`);
+    }
+    return res.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const [containerName, state, status, pubkey, name, runtime, image] = line.split("\t");
+        return {
+          hostId,
+          containerName: containerName || "",
+          state: state || "unknown",
+          running: state === "running",
+          status: status || state || "unknown",
+          pubkey: pubkey || "",
+          name: name || containerName || "",
+          runtime: runtime || "antigravity",
+          image: image || "",
+        };
+      });
+  }
+
+  async checkVolumeAuth(runtimeKey, image, homeVol, hostId = "local", signal) {
+    const spec = standaloneSpecFor(runtimeKey);
+    if (!spec || !homeVol) return false;
+    const host = this.getHost(hostId);
+    if (host.kind === "daemon") {
+      const res = await this.getDaemonClient(host)
+        .rpc("login.check", { runtimeKey, volumeName: homeVol, image }, { timeoutMs: 12_000, signal })
+        .catch(() => ({ signedIn: false }));
+      return Boolean(res?.signedIn);
+    }
+    const dockerHost = this.resolveDockerHost(hostId);
+    if (!dockerHost) {
+      const rt = this.runtimesByKey.get(runtimeKey);
+      if (rt) return rt.checkVolumeAuth(image, homeVol);
+    }
+    const volumes = await this.listDockerVolumes(hostId, signal);
+    if (!volumes.includes(homeVol)) return false;
+    const img = image || this.getHost(hostId).defaultImage || DEFAULT_LOCAL_IMAGE;
+    const res = await this.execDocker(
+      [
+        "run",
+        "--rm",
+        "--network=none",
+        "--user",
+        "1000:1000",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "-v",
+        `${homeVol}:/home/agent:ro`,
+        "--entrypoint",
+        "sh",
+        img,
+        "-c",
+        spec.authCheckCmd,
+      ],
+      { dockerHost, timeoutMs: 10_000, signal },
+    );
+    return res.code === 0;
+  }
+
+  async prepareVolumeForLogin(spec, image, homeVol, workspaceVol, hostId = "local", signal) {
+    const dockerHost = this.resolveDockerHost(hostId);
+    const img = await this.ensureImagePresent(image, hostId, { signal });
+    const mkdirs = spec.initDirs.join(" ");
+    const script = [
+      "set -e",
+      workspaceVol ? "chown 1000:1000 /workspace /dst" : "chown 1000:1000 /dst",
+      `mkdir -p ${mkdirs}`,
+      `chown -R 1000:1000 ${spec.chownPaths}`,
+    ].join("\n");
+    const args = [
+      "run",
+      "--rm",
+      "--user",
+      "0:0",
+      "--network=none",
+      "--cap-drop",
+      "ALL",
+      "--cap-add",
+      "CHOWN",
+      "--cap-add",
+      "DAC_OVERRIDE",
+      "--cap-add",
+      "FOWNER",
+      "--security-opt",
+      "no-new-privileges:true",
+      ...(workspaceVol ? ["-v", `${workspaceVol}:/workspace`] : []),
+      "-v",
+      `${homeVol}:/dst`,
+      "--entrypoint",
+      "sh",
+      img,
+      "-c",
+      script,
+    ];
+    const res = await this.execDocker(args, { dockerHost, timeoutMs: 20_000, signal });
+    if (res.code !== 0) {
+      throw new Error(
+        `Could not initialize volume ${homeVol} (exit ${res.code})${res.stderr.trim() ? `: ${res.stderr.trim()}` : ""}`,
+      );
+    }
+    return img;
+  }
+
+  async startInteractiveLogin(runtimeKey, image, homeVol, workspaceVol, hostId = "local") {
+    const spec = standaloneSpecFor(runtimeKey);
+    const loginSpec = spec?.login;
+    if (!spec || !loginSpec || loginSpec.mode === "terminal") {
+      throw new Error(`Use './buzzctl login ${homeVol.replace(/_home$/, "")}' in your terminal.`);
+    }
+    const host = this.getHost(hostId);
+    if (host.kind === "daemon") {
+      const client = this.getDaemonClient(host);
+      let sessionId = "";
+      let resolveDone;
+      const done = new Promise((resolve) => {
+        resolveDone = resolve;
+      });
+      const stopEvents = client.onEvent((event, data) => {
+        if (event === "login.done" && data?.sessionId && data.sessionId === sessionId) {
+          stopEvents();
+          resolveDone(data);
+        }
+      });
+      let info;
+      try {
+        info = await client.rpc(
+          "login.start",
+          { runtimeKey, volumeName: homeVol, image: image || host.defaultImage },
+          { timeoutMs: 35_000 },
+        );
+        sessionId = info.sessionId;
+      } catch (err) {
+        stopEvents();
+        throw err;
+      }
+      return {
+        infoPromise: Promise.resolve({ url: info.url, deviceCode: info.deviceCode || "" }),
+        submitCode: async (codeOrUrl) => {
+          const clean = asString(codeOrUrl).trim();
+          if (!clean) throw new Error("Paste the authorization code first.");
+          await client.rpc("login.submit", { sessionId, code: clean }, { timeoutMs: 15_000 });
+        },
+        cancel: async () => {
+          stopEvents();
+          await client.rpc("login.cancel", { sessionId }, { timeoutMs: 10_000 }).catch(() => undefined);
+          resolveDone({ ok: false, cancelled: true });
+        },
+        done,
+      };
+    }
+    const dockerHost = this.resolveDockerHost(hostId);
+    if (!dockerHost) {
+      const rt = this.runtimesByKey.get(runtimeKey);
+      if (rt) return rt.startInteractiveLogin({ image }, homeVol, workspaceVol);
+    }
+    if (!this.host.spawn) {
+      throw new Error("Sign-in requires Buzz Desktop host process support.");
+    }
+    const img = await this.prepareVolumeForLogin(spec, image, homeVol, workspaceVol, hostId);
+    let output = "";
+    let cancelled = false;
+    let infoResolved = false;
+    let resolveInfo;
+    let rejectInfo;
+    const infoPromise = new Promise((resolve, reject) => {
+      resolveInfo = resolve;
+      rejectInfo = reject;
+    });
+
+    const handleChunk = (chunk) => {
+      output += asString(chunk);
+      if (infoResolved) return;
+      const clean = stripAnsi(output);
+      const urlMatch = loginSpec.urlRegex?.exec(clean);
+      if (!urlMatch) return;
+      if (loginSpec.mode === "device-code") {
+        const codeMatch = loginSpec.codeRegex?.exec(clean);
+        if (!codeMatch) return;
+        infoResolved = true;
+        resolveInfo({ url: urlMatch[0], deviceCode: codeMatch[0] });
+      } else {
+        infoResolved = true;
+        resolveInfo({ url: urlMatch[0], deviceCode: "" });
+      }
+    };
+
+    const containerName = `${spec.volPrefix}-login-${Date.now().toString(36)}-${this.loginSeq++}`;
+    const args = [
+      ...(dockerHost ? ["-H", dockerHost] : []),
+      "run",
+      "-i",
+      "--rm",
+      "--name",
+      containerName,
+      "--network=host",
+      "--user",
+      "1000:1000",
+      "--read-only",
+      "--cap-drop",
+      "ALL",
+      "--security-opt",
+      "no-new-privileges:true",
+      "--tmpfs",
+      "/tmp:rw,nosuid,nodev,size=128m",
+      "-v",
+      `${homeVol}:/home/agent`,
+      "-e",
+      "HOME=/home/agent",
+      "-e",
+      "TERM=dumb",
+      img,
+      ...loginSpec.cmd,
+    ];
+    const proc = await this.host.spawn("docker", {
+      args,
+      onStdout: handleChunk,
+      onStderr: handleChunk,
+    });
+    this.activeLogins.add(proc);
+
+    const urlTimer = setTimeout(() => {
+      if (!infoResolved) {
+        infoResolved = true;
+        rejectInfo(
+          new Error(`Timed out waiting for sign-in link from ${loginSpec.cmd.join(" ")}.`),
+        );
+      }
+    }, 25_000);
+
+    const done = proc.exited.then((code) => {
+      clearTimeout(urlTimer);
+      this.activeLogins.delete(proc);
+      if (!infoResolved) {
+        infoResolved = true;
+        rejectInfo(
+          new Error(
+            stripAnsi(output).trim() ||
+              `Sign-in exited before producing a link (code ${code ?? "signal"}).`,
+          ),
+        );
+      }
+      if (cancelled) return { ok: false, cancelled: true };
+      if (code === 0) return { ok: true, output: stripAnsi(output).trim() };
+      return {
+        ok: false,
+        error:
+          stripAnsi(output).trim() ||
+          `${spec.shortLabel} sign-in failed (exit ${code ?? "signal"}).`,
+      };
+    });
+
+    return {
+      infoPromise,
+      submitCode: async (codeOrUrl) => {
+        const clean = asString(codeOrUrl).trim();
+        if (!clean) throw new Error("Paste the authorization code first.");
+        await proc.write(`${clean}\n`);
+      },
+      cancel: async () => {
+        cancelled = true;
+        clearTimeout(urlTimer);
+        this.activeLogins.delete(proc);
+        await proc.kill().catch(() => undefined);
+      },
+      done,
+    };
+  }
+
+  async logoutVolume(runtimeKey, image, homeVol, hostId = "local", signal) {
+    const spec = standaloneSpecFor(runtimeKey);
+    if (!spec || !homeVol) return;
+    const host = this.getHost(hostId);
+    if (host.kind === "daemon") {
+      await this.getDaemonClient(host).rpc(
+        "login.logout",
+        { runtimeKey, volumeName: homeVol, image: image || host.defaultImage },
+        { timeoutMs: 15_000, signal },
+      );
+      return;
+    }
+    const dockerHost = this.resolveDockerHost(hostId);
+    if (!dockerHost) {
+      const rt = this.runtimesByKey.get(runtimeKey);
+      if (rt) return rt.logoutVolume(image, homeVol);
+    }
+    const volumes = await this.listDockerVolumes(hostId, signal);
+    if (!volumes.includes(homeVol)) return;
+    const img = image || this.getHost(hostId).defaultImage || DEFAULT_LOCAL_IMAGE;
+    await this.execDocker(
+      [
+        "run",
+        "--rm",
+        "--network=none",
+        "--user",
+        "1000:1000",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "-v",
+        `${homeVol}:/home/agent`,
+        "--entrypoint",
+        "sh",
+        img,
+        "-c",
+        spec.logoutCmd,
+      ],
+      { dockerHost, timeoutMs: 10_000, signal },
+    );
+  }
+
+  async ensureVolumesSeeded(pubkey, cfg, hostId, signal) {
+    const targetHostId = hostId || cfg.hostId || "local";
+    const dockerHost = this.resolveDockerHost(targetHostId);
     const { homeVol, workspaceVol } = this.namesFor(pubkey);
     const spec = standaloneSpecFor(cfg.runtime);
     const extraDirs = [
@@ -3880,14 +5217,15 @@ class StandaloneManager {
       `${homeVol}:/dst`,
     ];
     if (cfg.authVolume) {
-      const existing = await this.listDockerVolumes();
+      const existing = await this.listDockerVolumes(targetHostId, signal);
       if (existing.includes(cfg.authVolume)) {
         args.push("-v", `${cfg.authVolume}:/src:ro`);
       }
     }
-    args.push("--entrypoint", "sh", cfg.image || "buzz-agent-sandbox:latest", "-c", scriptLines.join("\n"));
+    const img = cfg.image || this.getHost(targetHostId).defaultImage || DEFAULT_LOCAL_IMAGE;
+    args.push("--entrypoint", "sh", img, "-c", scriptLines.join("\n"));
 
-    const res = await this.execDocker(args, { timeoutMs: 20_000, signal });
+    const res = await this.execDocker(args, { dockerHost, timeoutMs: 25_000, signal });
     if (res.code !== 0) {
       throw new Error(
         `Failed to initialize sandbox volumes (exit ${res.code})${res.stderr.trim() ? `: ${res.stderr.trim()}` : ""}`,
@@ -3895,16 +5233,22 @@ class StandaloneManager {
     }
   }
 
-  async runCtl(pubkey, action, { payload, image, network = false, readOnly = false, timeoutMs = 25_000, signal } = {}) {
+  async runCtl(
+    pubkey,
+    action,
+    { hostId, payload, image, network = false, readOnly = false, timeoutMs = 25_000, signal } = {},
+  ) {
+    const resolvedHost = hostId ? this.getHost(hostId) : await this.discoverHostForPubkey(pubkey, signal);
+    const dockerHost = resolvedHost.dockerHost;
     const { containerName, homeVol } = this.namesFor(pubkey);
-    const img = image || this.defaultImageFor(pubkey);
+    const img = image || this.defaultImageFor(pubkey, resolvedHost.id);
     const stdinStr = payload !== undefined ? `${JSON.stringify(payload)}\n` : undefined;
 
-    // Fast path: docker exec into the already-running container (~15ms)
+    // Fast path: docker exec into the already-running container
     const execArgs = ["exec"];
     if (stdinStr !== undefined) execArgs.push("-i");
     execArgs.push(containerName, "/usr/local/bin/buzz-standalone-ctl", action);
-    const execRes = await this.execDocker(execArgs, { stdin: stdinStr, timeoutMs, signal });
+    const execRes = await this.execDocker(execArgs, { dockerHost, stdin: stdinStr, timeoutMs, signal });
     if (execRes.code === 0 && execRes.stdout.trim()) {
       return JSON.parse(execRes.stdout.trim());
     }
@@ -3928,7 +5272,7 @@ class StandaloneManager {
       img,
       action,
     ];
-    const runRes = await this.execDocker(runArgs, { stdin: stdinStr, timeoutMs, signal });
+    const runRes = await this.execDocker(runArgs, { dockerHost, stdin: stdinStr, timeoutMs, signal });
     if (runRes.code !== 0) {
       const msg = runRes.stderr.trim() || execRes.stderr.trim() || `exit ${runRes.code}`;
       throw new Error(`buzz-standalone-ctl ${action} failed: ${msg}`);
@@ -3936,18 +5280,78 @@ class StandaloneManager {
     return runRes.stdout.trim() ? JSON.parse(runRes.stdout.trim()) : {};
   }
 
-  async recreateAndStartContainer(pubkey, meta, signal) {
+  async writeToolsEnv(pubkey, enabledTools, { hostId, image, signal } = {}) {
+    const resolvedHost = hostId ? this.getHost(hostId) : await this.discoverHostForPubkey(pubkey, signal);
+    const entries = this.compileToolsEntries(enabledTools);
+    const hasEntries = Object.keys(entries).length > 0;
+    try {
+      await this.runCtl(pubkey, "set-tools", {
+        hostId: resolvedHost.id,
+        image,
+        payload: hasEntries ? { entries } : { clear: true },
+        signal,
+      });
+      return Object.keys(entries).sort();
+    } catch (err) {
+      // Backwards-compatible fallback for images built before `set-tools` existed.
+      if (!/unknown action/i.test(errorMessage(err))) throw err;
+    }
+
+    const dockerHost = resolvedHost.dockerHost;
+    const { homeVol } = this.namesFor(pubkey);
+    const img = image || this.defaultImageFor(pubkey, resolvedHost.id);
+    const content = hasEntries
+      ? `# Auto-generated by Hivepod. Do not commit.\n${serializeEnvEntries(entries)}\n`
+      : "";
+    const script = hasEntries
+      ? "umask 077 && mkdir -p /home/agent/.config/buzz-sandbox && cat > /home/agent/.config/buzz-sandbox/tools.env && chmod 0600 /home/agent/.config/buzz-sandbox/tools.env"
+      : "rm -f /home/agent/.config/buzz-sandbox/tools.env";
+    const res = await this.execDocker(
+      [
+        "run",
+        "--rm",
+        ...(hasEntries ? ["-i"] : []),
+        "--network=none",
+        "--user",
+        "1000:1000",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "-v",
+        `${homeVol}:/home/agent`,
+        "--entrypoint",
+        "sh",
+        img,
+        "-c",
+        script,
+      ],
+      { dockerHost, stdin: hasEntries ? content : undefined, timeoutMs: 20_000, signal },
+    );
+    if (res.code !== 0) {
+      throw new Error(`Failed to write tools.env into volume: ${res.stderr.trim() || `exit ${res.code}`}`);
+    }
+    return Object.keys(entries).sort();
+  }
+
+  async recreateAndStartContainer(pubkey, meta, hostIdOverride, signal) {
+    const resolvedHost = hostIdOverride
+      ? this.getHost(hostIdOverride)
+      : await this.discoverHostForPubkey(pubkey, signal);
+    const dockerHost = resolvedHost.dockerHost;
     const { slug, containerName, homeVol, workspaceVol } = this.namesFor(pubkey);
-    const image = meta.image || this.defaultImageFor(pubkey);
+    const image = meta.image || this.defaultImageFor(pubkey, resolvedHost.id);
 
     // Stop & remove any existing container with the same name
-    await this.execDocker(["rm", "-f", containerName], { timeoutMs: 15_000, signal }).catch(
-      () => undefined,
-    );
+    await this.execDocker(["rm", "-f", containerName], {
+      dockerHost,
+      timeoutMs: 15_000,
+      signal,
+    }).catch(() => undefined);
 
-    const isLoopback = /^wss?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(
-      asString(meta.community).trim(),
-    );
+    const isLoopback =
+      !dockerHost &&
+      /^wss?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(asString(meta.community).trim());
 
     const args = [
       "run",
@@ -3993,6 +5397,8 @@ class StandaloneManager {
       "--label",
       "buzz.agent.standalone=true",
       "--label",
+      `buzz.agent.host=${resolvedHost.id}`,
+      "--label",
       `buzz.agent.pubkey=${pubkey}`,
       "--label",
       `buzz.agent.name=${asString(meta.name || slug).replace(/[\r\n]/g, " ")}`,
@@ -4001,17 +5407,83 @@ class StandaloneManager {
       image,
     );
 
-    const res = await this.execDocker(args, { timeoutMs: 30_000, signal });
+    const res = await this.execDocker(args, { dockerHost, timeoutMs: 30_000, signal });
     if (res.code !== 0) {
       throw new Error(
         `Failed to start standalone container ${containerName} (exit ${res.code})${res.stderr.trim() ? `: ${res.stderr.trim()}` : ""}`,
       );
     }
-    this.cacheSummary(pubkey, meta);
+    this.cacheSummary(pubkey, meta, resolvedHost.id);
+  }
+
+  _intentStorageKey(hostId, name) {
+    return `${REG_INTENT_PREFIX}${safeSlug(hostId || "local", 24)}:${shortHash(asString(name).trim().toLowerCase())}`;
+  }
+
+  _readIntent(hostId, name) {
+    const rec = readStorage(this._intentStorageKey(hostId, name), null);
+    if (!rec || typeof rec !== "object" || typeof rec.pubkey !== "string") return null;
+    if (Date.now() - Number(rec.at || 0) > REG_INTENT_TTL_MS) {
+      writeStorage(this._intentStorageKey(hostId, name), null);
+      return null;
+    }
+    return rec;
+  }
+
+  _saveIntent(hostId, name, pubkey) {
+    writeStorage(this._intentStorageKey(hostId, name), {
+      hostId,
+      name,
+      pubkey,
+      at: Date.now(),
+    });
+  }
+
+  _clearIntentForPubkey(pubkey) {
+    try {
+      if (typeof localStorage === "undefined") return;
+      for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+        const k = localStorage.key(i);
+        if (!k || !k.startsWith(REG_INTENT_PREFIX)) continue;
+        const val = readStorage(k, null);
+        if (val?.pubkey === pubkey) localStorage.removeItem(k);
+      }
+    } catch {
+      // Ignore storage errors.
+    }
   }
 
   async provision({ name, picture, community, config, signal }) {
     const cfg = normalizeStandaloneConfig(config);
+    const host = this.getHost(cfg.hostId);
+    if (host.kind === "daemon") {
+      const res = await this.getDaemonClient(host).rpc(
+        "agents.provision",
+        { name, picture, community, config: { ...cfg, image: cfg.image || host.defaultImage } },
+        { timeoutMs: 10 * 60_000, signal },
+      );
+      this.cacheSummary(res.pubkey, { ...cfg, hostId: host.id, image: cfg.image || host.defaultImage }, host.id);
+      return res;
+    }
+    const img = await this.ensureImagePresent(cfg.image, host.id, { signal });
+    cfg.image = img;
+    cfg.hostId = host.id;
+
+    // Replay previous unactivated provision for the same (host, name) if its volume still exists.
+    const pending = this._readIntent(host.id, name);
+    if (pending?.pubkey) {
+      const existing = await this.runCtl(pending.pubkey, "get-config", {
+        hostId: host.id,
+        image: img,
+        readOnly: true,
+        signal,
+      }).catch(() => null);
+      if (existing?.pubkey === pending.pubkey) {
+        this.cacheSummary(pending.pubkey, { ...existing, hostId: host.id, image: img }, host.id);
+        return { pubkey: pending.pubkey, ...(picture ? { picture } : {}) };
+      }
+    }
+
     const keyRes = await this.execDocker(
       [
         "run",
@@ -4025,14 +5497,14 @@ class StandaloneManager {
         "no-new-privileges:true",
         "--entrypoint",
         "/usr/local/bin/buzz-standalone-ctl",
-        cfg.image,
+        img,
         "keygen",
       ],
-      { timeoutMs: 20_000, signal },
+      { dockerHost: host.dockerHost, timeoutMs: 25_000, signal },
     );
     if (keyRes.code !== 0 || !keyRes.stdout.trim()) {
       throw new Error(
-        `Failed to generate agent keypair in ${cfg.image} (have you rebuilt the image with './buzzctl build'?): ${keyRes.stderr.trim() || `exit ${keyRes.code}`}`,
+        `Failed to generate agent keypair in ${img}: ${keyRes.stderr.trim() || `exit ${keyRes.code}`}`,
       );
     }
     const { privkey_hex: privkeyHex, pubkey } = JSON.parse(keyRes.stdout.trim());
@@ -4040,9 +5512,10 @@ class StandaloneManager {
       throw new Error("buzz-standalone-ctl keygen returned an invalid pubkey");
     }
 
-    await this.ensureVolumesSeeded(pubkey, cfg, signal);
+    await this.ensureVolumesSeeded(pubkey, cfg, host.id, signal);
     const meta = await this.runCtl(pubkey, "init-agent", {
-      image: cfg.image,
+      hostId: host.id,
+      image: img,
       payload: {
         privkey_hex: privkeyHex,
         pubkey,
@@ -4053,21 +5526,42 @@ class StandaloneManager {
       },
       signal,
     });
-    this.cacheSummary(pubkey, meta);
+    if (cfg.enabledTools.length > 0) {
+      await this.writeToolsEnv(pubkey, cfg.enabledTools, { hostId: host.id, image: img, signal });
+    }
+    this._saveIntent(host.id, name, pubkey);
+    this.cacheSummary(pubkey, meta, host.id);
     return { pubkey, ...(picture ? { picture } : {}) };
   }
 
   async activate({ pubkey, name, community, auth, config, signal }) {
+    this._clearIntentForPubkey(pubkey);
+    const resolvedHost = config?.hostId
+      ? this.getHost(config.hostId)
+      : await this.discoverHostForPubkey(pubkey, signal);
+    if (resolvedHost.kind === "daemon") {
+      await this.getDaemonClient(resolvedHost).rpc(
+        "agents.activate",
+        { pubkey, name, community, auth, config },
+        { timeoutMs: 10 * 60_000, signal },
+      );
+      this.cacheSummary(pubkey, { ...(config || {}), hostId: resolvedHost.id }, resolvedHost.id);
+      return;
+    }
     let existing = {};
     try {
-      existing = await this.getConfig(pubkey, signal);
+      existing = await this.getConfig(pubkey, signal, resolvedHost.id);
     } catch {
       // Fresh volume or retry before init.
     }
-    const cfg = normalizeStandaloneConfig(config !== undefined ? { ...existing, ...config } : existing);
-    await this.ensureVolumesSeeded(pubkey, cfg, signal);
+    const cfg = normalizeStandaloneConfig(
+      config !== undefined ? { ...existing, ...config, hostId: resolvedHost.id } : { ...existing, hostId: resolvedHost.id },
+    );
+    cfg.image = await this.ensureImagePresent(cfg.image, resolvedHost.id, { signal });
+    await this.ensureVolumesSeeded(pubkey, cfg, resolvedHost.id, signal);
 
     const updated = await this.runCtl(pubkey, "set-config", {
+      hostId: resolvedHost.id,
       image: cfg.image,
       payload: {
         ...cfg,
@@ -4078,7 +5572,16 @@ class StandaloneManager {
       signal,
     });
 
+    if (cfg.enabledTools.length > 0 || (Array.isArray(config?.enabledTools) && config.enabledTools.length === 0)) {
+      await this.writeToolsEnv(pubkey, cfg.enabledTools, {
+        hostId: resolvedHost.id,
+        image: cfg.image,
+        signal,
+      });
+    }
+
     await this.runCtl(pubkey, "publish-profile", {
+      hostId: resolvedHost.id,
       image: cfg.image,
       network: true,
       payload: { name, community },
@@ -4086,11 +5589,21 @@ class StandaloneManager {
       signal,
     });
 
-    await this.recreateAndStartContainer(pubkey, updated, signal);
+    await this.recreateAndStartContainer(pubkey, updated, resolvedHost.id, signal);
   }
 
   async profile({ pubkey, community, name, picture, signal }) {
+    const host = await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      await this.getDaemonClient(host).rpc(
+        "agents.profile",
+        { pubkey, community, name, picture: picture || "" },
+        { timeoutMs: 30_000, signal },
+      );
+      return;
+    }
     await this.runCtl(pubkey, "publish-profile", {
+      hostId: host.id,
       network: true,
       payload: {
         name,
@@ -4103,44 +5616,116 @@ class StandaloneManager {
   }
 
   async getInstructions({ pubkey, signal }) {
-    const res = await this.runCtl(pubkey, "get-instructions", { readOnly: true, signal });
+    const host = await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      const res = await this.getDaemonClient(host).rpc(
+        "agents.getInstructions",
+        { pubkey },
+        { timeoutMs: 20_000, signal },
+      );
+      return asString(res?.instructions);
+    }
+    const res = await this.runCtl(pubkey, "get-instructions", { hostId: host.id, readOnly: true, signal });
     return asString(res?.instructions);
   }
 
   async setInstructions({ pubkey, instructions, signal }) {
+    const host = await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      await this.getDaemonClient(host).rpc(
+        "agents.setInstructions",
+        { pubkey, instructions: asString(instructions) },
+        { timeoutMs: 30_000, signal },
+      );
+      return;
+    }
     await this.runCtl(pubkey, "set-instructions", {
+      hostId: host.id,
       payload: { instructions: asString(instructions) },
       signal,
     });
     const { containerName } = this.namesFor(pubkey);
-    const status = await this.getContainerStatus(pubkey, signal);
+    const status = await this.getContainerStatus(pubkey, signal, host.id);
     if (status.running) {
-      await this.execDocker(["restart", containerName], { timeoutMs: 20_000, signal });
+      await this.execDocker(["restart", containerName], {
+        dockerHost: host.dockerHost,
+        timeoutMs: 20_000,
+        signal,
+      });
     }
   }
 
   async remove({ pubkey, signal }) {
+    this._clearIntentForPubkey(pubkey);
+    const host = await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      await this.getDaemonClient(host)
+        .rpc("agents.remove", { pubkey }, { timeoutMs: 30_000, signal })
+        .catch(() => undefined);
+      this.deleteSummary(pubkey);
+      return;
+    }
     const { containerName, workspaceVol, homeVol } = this.namesFor(pubkey);
-    await this.execDocker(["rm", "-f", containerName], { timeoutMs: 20_000, signal }).catch(
-      () => undefined,
-    );
+    await this.execDocker(["rm", "-f", containerName], {
+      dockerHost: host.dockerHost,
+      timeoutMs: 20_000,
+      signal,
+    }).catch(() => undefined);
     await this.execDocker(["volume", "rm", "-f", workspaceVol, homeVol], {
+      dockerHost: host.dockerHost,
       timeoutMs: 20_000,
       signal,
     }).catch(() => undefined);
     this.deleteSummary(pubkey);
   }
 
-  async getConfig(pubkey, signal) {
-    const meta = await this.runCtl(pubkey, "get-config", { readOnly: true, signal });
-    this.cacheSummary(pubkey, meta);
-    return meta;
+  async getConfig(pubkey, signal, hostIdOverride) {
+    const host = hostIdOverride
+      ? this.getHost(hostIdOverride)
+      : await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      const meta = await this.getDaemonClient(host).rpc(
+        "agents.getConfig",
+        { pubkey },
+        { timeoutMs: 20_000, signal },
+      );
+      const merged = { ...meta, hostId: host.id };
+      this.cacheSummary(pubkey, merged, host.id);
+      return merged;
+    }
+    const meta = await this.runCtl(pubkey, "get-config", {
+      hostId: host.id,
+      readOnly: true,
+      signal,
+    });
+    const merged = { ...meta, hostId: host.id };
+    this.cacheSummary(pubkey, merged, host.id);
+    return merged;
   }
 
   async saveAndRestart(agent, draft, signal) {
     const cfg = normalizeStandaloneConfig(draft);
-    await this.ensureVolumesSeeded(agent.pubkey, cfg, signal);
+    const host = await this.discoverHostForPubkey(agent.pubkey, signal);
+    cfg.hostId = host.id;
+    if (host.kind === "daemon") {
+      const updated = await this.getDaemonClient(host).rpc(
+        "agents.updateConfig",
+        {
+          pubkey: agent.pubkey,
+          name: agent.name,
+          community: agent.relay,
+          config: cfg,
+        },
+        { timeoutMs: 10 * 60_000, signal },
+      );
+      const merged = { ...updated, hostId: host.id };
+      this.cacheSummary(agent.pubkey, merged, host.id);
+      return merged;
+    }
+    cfg.image = await this.ensureImagePresent(cfg.image, host.id, { signal });
+    await this.ensureVolumesSeeded(agent.pubkey, cfg, host.id, signal);
     const updated = await this.runCtl(agent.pubkey, "set-config", {
+      hostId: host.id,
       image: cfg.image,
       payload: {
         ...cfg,
@@ -4149,11 +5734,27 @@ class StandaloneManager {
       },
       signal,
     });
-    await this.recreateAndStartContainer(agent.pubkey, updated, signal);
-    return updated;
+    const toolKeys = await this.writeToolsEnv(agent.pubkey, cfg.enabledTools, {
+      hostId: host.id,
+      image: cfg.image,
+      signal,
+    });
+    await this.recreateAndStartContainer(agent.pubkey, updated, host.id, signal);
+    return { ...updated, hostId: host.id, toolKeys };
   }
 
-  async getContainerStatus(pubkey, signal) {
+  async getContainerStatus(pubkey, signal, hostIdOverride) {
+    const host = hostIdOverride
+      ? this.getHost(hostIdOverride)
+      : await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      const st = await this.getDaemonClient(host).rpc(
+        "agents.status",
+        { pubkey },
+        { timeoutMs: 12_000, signal },
+      );
+      return { ...st, host };
+    }
     const { containerName } = this.namesFor(pubkey);
     const res = await this.execDocker(
       [
@@ -4162,10 +5763,17 @@ class StandaloneManager {
         "{{.State.Status}}|{{.State.Running}}|{{.State.StartedAt}}|{{.RestartCount}}",
         containerName,
       ],
-      { timeoutMs: 8_000, signal },
+      { dockerHost: host.dockerHost, timeoutMs: 10_000, signal },
     );
     if (res.code !== 0 || !res.stdout.trim()) {
-      return { exists: false, status: "missing", running: false, startedAt: "", restartCount: 0 };
+      return {
+        exists: false,
+        status: "missing",
+        running: false,
+        startedAt: "",
+        restartCount: 0,
+        host,
+      };
     }
     const [status, runningRaw, startedAt, restartsRaw] = res.stdout.trim().split("|");
     return {
@@ -4174,30 +5782,88 @@ class StandaloneManager {
       running: runningRaw === "true",
       startedAt: startedAt || "",
       restartCount: Number(restartsRaw) || 0,
+      host,
     };
   }
 
-  async stopContainer(pubkey, signal) {
+  async stopContainer(pubkey, signal, hostIdOverride) {
+    const host = hostIdOverride
+      ? this.getHost(hostIdOverride)
+      : await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      await this.getDaemonClient(host).rpc("agents.stop", { pubkey }, { timeoutMs: 25_000, signal });
+      return;
+    }
     const { containerName } = this.namesFor(pubkey);
-    await this.execDocker(["stop", containerName], { timeoutMs: 20_000, signal });
+    await this.execDocker(["stop", containerName], {
+      dockerHost: host.dockerHost,
+      timeoutMs: 20_000,
+      signal,
+    });
   }
 
-  async restartContainer(pubkey, signal) {
-    const meta = await this.getConfig(pubkey, signal);
-    await this.recreateAndStartContainer(pubkey, meta, signal);
+  async startOrRestartContainerByName(containerName, hostId = "local", action = "restart", signal, pubkey = "") {
+    const host = this.getHost(hostId);
+    if (host.kind === "daemon") {
+      const method = action === "stop" ? "agents.stop" : action === "start" ? "agents.start" : "agents.restart";
+      await this.getDaemonClient(host).rpc(method, { pubkey }, { timeoutMs: 30_000, signal });
+      return;
+    }
+    const dockerHost = this.resolveDockerHost(hostId);
+    const cmd = action === "stop" ? "stop" : action === "start" ? "start" : "restart";
+    const res = await this.execDocker([cmd, containerName], {
+      dockerHost,
+      timeoutMs: 25_000,
+      signal,
+    });
+    if (res.code !== 0) {
+      throw new Error(res.stderr.trim() || `docker ${cmd} ${containerName} failed (exit ${res.code})`);
+    }
+  }
+
+  async restartContainer(pubkey, signal, hostIdOverride) {
+    const host = hostIdOverride
+      ? this.getHost(hostIdOverride)
+      : await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      await this.getDaemonClient(host).rpc("agents.restart", { pubkey }, { timeoutMs: 35_000, signal });
+      return;
+    }
+    const meta = await this.getConfig(pubkey, signal, host.id);
+    await this.recreateAndStartContainer(pubkey, meta, host.id, signal);
   }
 
   async getContainerLogs(pubkey, tail = 80, signal) {
+    const host = await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      const res = await this.getDaemonClient(host).rpc(
+        "agents.logs",
+        { pubkey, tail },
+        { timeoutMs: 15_000, signal },
+      );
+      return asString(res?.logs);
+    }
     const { containerName } = this.namesFor(pubkey);
     const res = await this.execDocker(["logs", "--tail", String(tail), containerName], {
-      timeoutMs: 10_000,
+      dockerHost: host.dockerHost,
+      timeoutMs: 12_000,
       signal,
     });
     return `${res.stdout}${res.stderr}`.trim();
   }
 
   async listTranscripts(pubkey, signal) {
+    const host = await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      const res = await this.getDaemonClient(host).rpc(
+        "agents.transcripts.list",
+        { pubkey },
+        { timeoutMs: 15_000, signal },
+      );
+      return Array.isArray(res?.conversations) ? res.conversations : [];
+    }
     const res = await this.runCtl(pubkey, "transcripts-list", {
+      hostId: host.id,
       readOnly: true,
       timeoutMs: 12_000,
       signal,
@@ -4207,7 +5873,17 @@ class StandaloneManager {
 
   async readTranscript(pubkey, convKey, signal) {
     if (!convKey) return undefined;
+    const host = await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      const res = await this.getDaemonClient(host).rpc(
+        "agents.transcripts.read",
+        { pubkey, key: convKey },
+        { timeoutMs: 15_000, signal },
+      );
+      return res?.transcript || undefined;
+    }
     const res = await this.runCtl(pubkey, "transcripts-read", {
+      hostId: host.id,
       readOnly: true,
       payload: { key: convKey },
       timeoutMs: 12_000,
@@ -4217,7 +5893,17 @@ class StandaloneManager {
   }
 
   async clearTranscript(pubkey, convKey, signal) {
+    const host = await this.discoverHostForPubkey(pubkey, signal);
+    if (host.kind === "daemon") {
+      await this.getDaemonClient(host).rpc(
+        "agents.transcripts.clear",
+        { pubkey, key: convKey || "" },
+        { timeoutMs: 15_000, signal },
+      );
+      return;
+    }
     await this.runCtl(pubkey, "transcripts-clear", {
+      hostId: host.id,
       payload: convKey ? { key: convKey } : { all: true },
       timeoutMs: 12_000,
       signal,
@@ -4298,9 +5984,161 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
     return { models, loading, refresh };
   }
 
+  function useManagerVersion() {
+    const [ver, setVer] = React.useState(0);
+    React.useEffect(() => manager.subscribe(() => setVer((v) => v + 1)), []);
+    return ver;
+  }
+
+  function openHivepodSettings(tab) {
+    const nav = ctx.reflect.get("navigation");
+    if (!nav?.open) return;
+    void nav.open({
+      version: 1,
+      kind: "settings",
+      section: "buzz-agent.hivepod/hivepod",
+      ...(tab ? { route: { version: 1, params: tab } } : {}),
+    });
+  }
+
+  function hostDisplayLabel(host) {
+    if (!host || host.builtin) return "Local Docker";
+    if (host.kind === "daemon") {
+      const role = host.user?.role ? ` · ${host.user.role}` : "";
+      return `${host.name} (${host.displayHost || "daemon"}${role})`;
+    }
+    return `${host.name} (${host.dockerHost})`;
+  }
+
+  function ToolSelectorCard({ hostId = "local", enabledTools, activeToolKeys = [], disabled, onChange }) {
+    const version = useManagerVersion();
+    const ui = ctx.reflect.get("ui");
+    const nav = ctx.reflect.get("navigation");
+    const host = manager.getHost(hostId);
+    const [summary, setSummary] = React.useState([]);
+    const [loading, setLoading] = React.useState(false);
+
+    React.useEffect(() => {
+      let alive = true;
+      setLoading(host.kind === "daemon");
+      void manager
+        .getToolsSummaryForHost(host.id)
+        .then((rows) => {
+          if (alive) setSummary(rows);
+        })
+        .catch(() => {
+          if (alive) setSummary([]);
+        })
+        .finally(() => {
+          if (alive) setLoading(false);
+        });
+      return () => {
+        alive = false;
+      };
+    }, [host.id, host.kind, version]);
+
+    const selected = new Set(Array.isArray(enabledTools) ? enabledTools : []);
+    const configuredDefs = summary.filter((d) => d.configured);
+    const unconfiguredCount = Math.max(0, summary.length - configuredDefs.length);
+    const canManage = host.kind !== "daemon" || host.user?.role === "admin";
+
+    const btn = (label, onClick, opts = {}) =>
+      ui?.Button
+        ? h(ui.Button, { type: "button", size: "sm", onClick, ...opts }, label)
+        : h("button", { type: "button", onClick, ...opts }, label);
+
+    const toggle = (toolId) => {
+      const next = new Set(selected);
+      if (next.has(toolId)) next.delete(toolId);
+      else next.add(toolId);
+      onChange([...next]);
+    };
+
+    return h(
+      "div",
+      {
+        className: "ui-card",
+        style: {
+          padding: "var(--space-3, 12px)",
+          display: "grid",
+          gap: "var(--space-2, 8px)",
+        },
+      },
+      h(
+        "div",
+        { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" } },
+        h(
+          "strong",
+          { style: { fontSize: "0.875rem" } },
+          `Tools & Credentials${host.kind === "daemon" ? ` · ${host.name}` : ""}`,
+        ),
+        nav?.open &&
+          canManage &&
+          btn("Manage tools", () => openHivepodSettings("tools"), { disabled }),
+      ),
+      loading
+        ? h("p", { style: { fontSize: "0.78rem", opacity: 0.72, margin: 0 } }, "Loading available tools…")
+        : configuredDefs.length === 0
+          ? h(
+              "p",
+              { style: { fontSize: "0.78rem", opacity: 0.78, margin: 0 } },
+              host.kind === "daemon" && host.user?.role !== "admin"
+                ? `No shared tools are configured on ${host.name} yet. Ask a daemon Admin to enable tools.`
+                : "No tool credentials configured yet. Add GitHub, Sentry, Grafana, AWS, Alchemy, or API keys once in Settings → Plugins → Hivepod → Tools — no .env file paths needed.",
+            )
+          : h(
+              "div",
+              { style: { display: "grid", gap: "6px" } },
+              ...configuredDefs.map((def) => {
+                const checked = selected.has(def.id);
+                const keyCount = Number(def.keyCount) || 0;
+                return h(
+                  "label",
+                  {
+                    key: def.id,
+                    style: {
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      fontSize: "0.84rem",
+                      cursor: disabled ? "default" : "pointer",
+                    },
+                  },
+                  h("input", {
+                    type: "checkbox",
+                    checked,
+                    disabled,
+                    onChange: () => toggle(def.id),
+                  }),
+                  h("span", { style: { fontWeight: 500 } }, def.title),
+                  h(
+                    "span",
+                    { style: { fontSize: "0.74rem", opacity: 0.7 } },
+                    `${def.subtitle} (${keyCount} ${keyCount === 1 ? "key" : "keys"})`,
+                  ),
+                );
+              }),
+              unconfiguredCount > 0 &&
+                canManage &&
+                h(
+                  "p",
+                  { style: { fontSize: "0.74rem", opacity: 0.68, margin: "2px 0 0" } },
+                  "Configure additional tools in Settings → Plugins → Hivepod → Tools.",
+                ),
+            ),
+      activeToolKeys.length > 0 &&
+        h(
+          "p",
+          { style: { fontSize: "0.74rem", opacity: 0.75, margin: 0 } },
+          `Active in volume tools.env: ${activeToolKeys.join(", ")}`,
+        ),
+    );
+  }
+
   function StandaloneLoginCard({
     runtimeKey,
     config,
+    hostId,
     targetHomeVol,
     targetWorkspaceVol,
     seedVolume,
@@ -4309,7 +6147,9 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
   }) {
     const ui = ctx.reflect.get("ui");
     const spec = standaloneSpecFor(runtimeKey);
-    const rt = runtimesByKey.get(runtimeKey);
+    const effectiveHostId = hostId || config?.hostId || "local";
+    const host = manager.getHost(effectiveHostId);
+    const effectiveImage = config?.image || host.defaultImage || DEFAULT_LOCAL_IMAGE;
     const [status, setStatus] = React.useState("checking");
     const [phase, setPhase] = React.useState("idle");
     const [authUrl, setAuthUrl] = React.useState("");
@@ -4321,19 +6161,29 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
     const loginRef = React.useRef(null);
 
     const checkStatus = React.useCallback(async () => {
-      if (!rt || !spec) {
+      if (!spec) {
         setStatus("none");
         return;
       }
       setStatus("checking");
       try {
-        const direct = await rt.checkVolumeAuth(config.image, targetHomeVol);
+        const direct = await manager.checkVolumeAuth(
+          runtimeKey,
+          effectiveImage,
+          targetHomeVol,
+          effectiveHostId,
+        );
         if (direct) {
           setStatus("signed-in");
           return;
         }
         if (seedVolume && seedVolume !== targetHomeVol) {
-          const seeded = await rt.checkVolumeAuth(config.image, seedVolume);
+          const seeded = await manager.checkVolumeAuth(
+            runtimeKey,
+            effectiveImage,
+            seedVolume,
+            effectiveHostId,
+          );
           if (seeded) {
             setStatus("seeded");
             return;
@@ -4343,7 +6193,7 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
       } catch {
         setStatus("signed-out");
       }
-    }, [rt, spec, config.image, targetHomeVol, seedVolume]);
+    }, [runtimeKey, spec, effectiveImage, targetHomeVol, seedVolume, effectiveHostId]);
 
     React.useEffect(() => {
       void checkStatus();
@@ -4355,11 +6205,11 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
       };
     }, [checkStatus]);
 
-    if (!spec || !rt) {
+    if (!spec) {
       return h(
         "div",
         { className: "ui-card", style: { padding: "12px", fontSize: "0.82rem", opacity: 0.85 } },
-        "Built-in buzz-agent uses provider API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY) supplied via your Tools env file.",
+        "Built-in buzz-agent uses provider API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY) configured under Model API Keys in Settings → Plugins → Hivepod → Tools.",
       );
     }
 
@@ -4387,7 +6237,13 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
       setCodeInput("");
       setPhase("starting");
       try {
-        const session = await rt.startInteractiveLogin(config, targetHomeVol, targetWorkspaceVol);
+        const session = await manager.startInteractiveLogin(
+          runtimeKey,
+          effectiveImage,
+          targetHomeVol,
+          targetWorkspaceVol,
+          effectiveHostId,
+        );
         loginRef.current = session;
         session.done.then(async (res) => {
           if (loginRef.current === session) loginRef.current = null;
@@ -4397,7 +6253,7 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
             setDeviceCode("");
             setCodeInput("");
             setStatus("signed-in");
-            setNotice(`Signed in to ${spec.shortLabel}.`);
+            setNotice(`Signed in to ${spec.shortLabel}${host.builtin ? "" : ` on ${host.name}`}.`);
             await onSignedIn?.(targetHomeVol);
           } else if (!res.cancelled) {
             setPhase("idle");
@@ -4452,7 +6308,9 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
               ? "Free tier ready (optional sign-in)"
               : "Not signed in";
 
-    const terminalCmd = `./buzzctl login ${targetHomeVol.replace(/_home$/, "")}`;
+    const terminalCmd = host.dockerHost
+      ? `docker -H ${host.dockerHost} run -it --rm -v ${targetHomeVol}:/home/agent ${effectiveImage} ${spec.acpCmd[0] === "pi-acp" ? "pi" : spec.acpCmd[0]}`
+      : `./buzzctl login ${targetHomeVol.replace(/_home$/, "")}`;
 
     return h(
       "div",
@@ -4467,7 +6325,11 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
       h(
         "div",
         { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" } },
-        h("strong", { style: { fontSize: "0.875rem" } }, `${spec.shortLabel} Account`),
+        h(
+          "strong",
+          { style: { fontSize: "0.875rem" } },
+          `${spec.shortLabel} Account${host.builtin ? "" : ` · ${host.name}`}`,
+        ),
         h("span", { style: { fontSize: "0.75rem", opacity: 0.8 } }, statusBadge),
       ),
       error &&
@@ -4512,7 +6374,7 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
                 btn("Sign out", async () => {
                   setError("");
                   setNotice("");
-                  await rt.logoutVolume(config.image, targetHomeVol);
+                  await manager.logoutVolume(runtimeKey, effectiveImage, targetHomeVol, effectiveHostId);
                   setStatus("signed-out");
                   setNotice(`Signed out of ${spec.shortLabel}.`);
                 }, { disabled }),
@@ -4669,32 +6531,128 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
     showEffort = true,
     onReadyChange,
   }) {
+    useManagerVersion();
     const current = normalizeStandaloneConfig(config);
+    const hosts = manager.listHosts();
+    const activeHost = manager.getHost(current.hostId);
     const { models, loading, refresh } = useStandaloneModels(current.runtime, current);
     const ui = ctx.reflect.get("ui");
+    const nav = ctx.reflect.get("navigation");
+    const [hostStatus, setHostStatus] = React.useState({ checked: false, ok: false, version: null, images: [], error: "" });
 
     React.useEffect(() => {
       onReadyChange?.(true);
     }, [onReadyChange]);
 
+    React.useEffect(() => {
+      let alive = true;
+      setHostStatus({ checked: false, ok: false, version: null, images: [], error: "" });
+      void manager
+        .checkDockerStatus(activeHost.id)
+        .then((info) => {
+          if (alive) setHostStatus({ checked: true, ...info });
+        })
+        .catch((err) => {
+          if (alive) {
+            setHostStatus({ checked: true, ok: false, version: null, images: [], error: errorMessage(err) });
+          }
+        });
+      return () => {
+        alive = false;
+      };
+    }, [activeHost.id]);
+
     const selectedId = current.model || models.current;
     const modelObj = models.models.find((m) => m.id === selectedId);
     const efforts = modelObj?.efforts?.length ? modelObj.efforts : DEFAULT_EFFORTS;
+    const imageReady = hostStatus.images.includes(current.image);
 
-    const wrapField = (label, child) =>
+    const wrapField = (label, child, description) =>
       ui?.Field
-        ? h(ui.Field, { label }, child)
+        ? h(ui.Field, { label, description }, child)
         : h(
             "label",
             { style: { display: "grid", gap: "4px", fontSize: "0.875rem" } },
             h("span", { style: { fontWeight: 500 } }, label),
             child,
+            description &&
+              h("span", { style: { opacity: 0.72, fontSize: "0.75rem" } }, description),
           );
+
+    const hostHint = !hostStatus.checked
+      ? `Checking Docker on ${activeHost.name}…`
+      : hostStatus.ok
+        ? `Docker ${hostStatus.version}${activeHost.dockerHost ? ` (${activeHost.dockerHost})` : ""} · ${
+            imageReady
+              ? `Image ready`
+              : current.image.includes("/")
+                ? `Will pull ${current.image} on create`
+                : `Image '${current.image}' not found`
+          }`
+        : hostStatus.error || `Docker unreachable on ${activeHost.name}`;
 
     const rows = h(
       React.Fragment,
       null,
       harnessControl,
+      wrapField(
+        "Host",
+        h(
+          "div",
+          { style: { display: "flex", alignItems: "center", gap: "8px", width: "100%" } },
+          h(
+            "select",
+            {
+              "aria-label": "Docker host",
+              value: activeHost.id,
+              disabled,
+              style: { ...selectStyle, flex: 1 },
+              onChange: (e) => {
+                const nextHost = manager.getHost(e.target.value);
+                const prevDefault = activeHost.defaultImage || DEFAULT_LOCAL_IMAGE;
+                const nextImage =
+                  !current.image || current.image === prevDefault
+                    ? nextHost.defaultImage
+                    : current.image;
+                onChange({
+                  ...current,
+                  hostId: nextHost.id,
+                  image: nextImage,
+                });
+              },
+            },
+            ...hosts.map((host) =>
+              h(
+                "option",
+                { key: host.id, value: host.id },
+                hostDisplayLabel(host),
+              ),
+            ),
+          ),
+          nav?.open &&
+            (ui?.Button
+              ? h(
+                  ui.Button,
+                  {
+                    type: "button",
+                    size: "sm",
+                    disabled,
+                    onClick: () => openHivepodSettings("hosts"),
+                  },
+                  "Hosts",
+                )
+              : h(
+                  "button",
+                  {
+                    type: "button",
+                    disabled,
+                    onClick: () => openHivepodSettings("hosts"),
+                  },
+                  "Hosts",
+                )),
+        ),
+        hostHint,
+      ),
       wrapField(
         "Runtime",
         h(
@@ -4806,14 +6764,16 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
   }
 
   function Create({ config, onChange, disabled }) {
+    useManagerVersion();
     const current = normalizeStandaloneConfig(config);
+    const activeHost = manager.getHost(current.hostId);
     const ui = ctx.reflect.get("ui");
     const [volumes, setVolumes] = React.useState([]);
 
     const reloadVolumes = React.useCallback(async () => {
-      const list = await manager.listDockerVolumes();
+      const list = await manager.listDockerVolumes(activeHost.id);
       setVolumes(list);
-    }, []);
+    }, [activeHost.id]);
 
     React.useEffect(() => {
       void reloadVolumes();
@@ -4855,9 +6815,16 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
           onChange: (e) => onChange({ ...current, instructions: e.target.value }),
         }),
       ),
+      h(ToolSelectorCard, {
+        hostId: activeHost.id,
+        enabledTools: current.enabledTools,
+        disabled,
+        onChange: (enabledTools) => onChange({ ...current, enabledTools }),
+      }),
       h(StandaloneLoginCard, {
         runtimeKey: current.runtime,
         config: current,
+        hostId: activeHost.id,
         targetHomeVol: loginVolume,
         disabled,
         onSignedIn: async (vol) => {
@@ -4867,32 +6834,60 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
           }
         },
       }),
-      wrapField(
-        "Sandbox Auth Volume",
-        "Optional Docker volume to copy existing runtime credentials from on first launch.",
+      h(
+        "details",
+        {
+          className: "ui-card",
+          style: { padding: "var(--space-3, 12px)" },
+        },
         h(
-          "select",
-          {
-            value: current.authVolume,
-            disabled,
-            style: selectStyle,
-            onChange: (e) => onChange({ ...current, authVolume: e.target.value }),
-          },
-          h("option", { value: "" }, "None (sign in per agent later)"),
-          ...authVolumes.map((v) => h("option", { key: v, value: v }, v)),
+          "summary",
+          { style: { cursor: "pointer", fontSize: "0.84rem", fontWeight: 500 } },
+          "Advanced (image, auth seed volume, legacy env file)",
         ),
-      ),
-      wrapField(
-        "Tools env file (optional)",
-        "Absolute host path to a KEY=VALUE env file (mounted read-only at /etc/buzz/tools.env) for GH_TOKEN, AWS_*, SENTRY_AUTH_TOKEN, GRAFANA_*, ALCHEMY_ACCESS_KEY, etc.",
-        h("input", {
-          type: "text",
-          value: current.envFile,
-          disabled,
-          placeholder: "/path/to/agents/tools.env",
-          style: selectStyle,
-          onChange: (e) => onChange({ ...current, envFile: e.target.value }),
-        }),
+        h(
+          "div",
+          { style: { display: "grid", gap: "var(--space-3, 12px)", marginTop: "10px" } },
+          wrapField(
+            "Sandbox image",
+            `Docker image on ${activeHost.name} (default: ${activeHost.defaultImage}).`,
+            h("input", {
+              type: "text",
+              value: current.image,
+              disabled,
+              style: selectStyle,
+              onChange: (e) => onChange({ ...current, image: e.target.value }),
+            }),
+          ),
+          wrapField(
+            "Sandbox Auth Volume",
+            `Optional Docker volume on ${activeHost.name} to copy existing runtime credentials from on first launch.`,
+            h(
+              "select",
+              {
+                value: current.authVolume,
+                disabled,
+                style: selectStyle,
+                onChange: (e) => onChange({ ...current, authVolume: e.target.value }),
+              },
+              h("option", { value: "" }, "None (sign in per agent later)"),
+              ...authVolumes.map((v) => h("option", { key: v, value: v }, v)),
+            ),
+          ),
+          activeHost.kind !== "daemon" &&
+            wrapField(
+              "Legacy host Tools env file (optional)",
+              "Optional absolute file path on the target Docker host mounted at /etc/buzz/tools.env. Prefer Tools & Credentials above instead.",
+              h("input", {
+                type: "text",
+                value: current.envFile,
+                disabled,
+                placeholder: "/path/to/agents/tools.env",
+                style: selectStyle,
+                onChange: (e) => onChange({ ...current, envFile: e.target.value }),
+              }),
+            ),
+        ),
       ),
     );
   }
@@ -5175,12 +7170,15 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
   }
 
   function StandaloneSettingsTab({ agent, settingsHost, settingsContent }) {
+    useManagerVersion();
     const ui = ctx.reflect.get("ui");
     const [saved, setSaved] = React.useState(() => defaultStandaloneConfig());
     const [draft, setDraft] = React.useState(() => defaultStandaloneConfig());
+    const [activeToolKeys, setActiveToolKeys] = React.useState([]);
     const [loaded, setLoaded] = React.useState(false);
     const [saving, setSaving] = React.useState(false);
     const [busyAction, setBusyAction] = React.useState(false);
+    const [pulling, setPulling] = React.useState(false);
     const [error, setError] = React.useState("");
     const [notice, setNotice] = React.useState("");
     const [containerStatus, setContainerStatus] = React.useState({
@@ -5189,6 +7187,7 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
       running: false,
       startedAt: "",
       restartCount: 0,
+      host: LOCAL_HOST,
     });
     const [dockerInfo, setDockerInfo] = React.useState({
       checked: false,
@@ -5202,20 +7201,25 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
       draft,
     );
     const names = manager.namesFor(agent.pubkey);
+    const activeHost = manager.getHost(draft.hostId || containerStatus.host?.id || "local");
 
-    const refreshState = React.useCallback(async () => {
+    const refreshState = React.useCallback(async (hostIdHint) => {
+      const host = hostIdHint
+        ? manager.getHost(hostIdHint)
+        : await manager.discoverHostForPubkey(agent.pubkey);
       const [info, cStatus] = await Promise.all([
-        manager.checkDockerStatus(),
-        manager.getContainerStatus(agent.pubkey).catch(() => ({
+        manager.checkDockerStatus(host.id),
+        manager.getContainerStatus(agent.pubkey, undefined, host.id).catch(() => ({
           exists: false,
           status: "unknown",
           running: false,
           startedAt: "",
           restartCount: 0,
+          host,
         })),
       ]);
       setDockerInfo({ checked: true, ...info });
-      setContainerStatus(cStatus);
+      setContainerStatus({ ...cStatus, host });
     }, [agent.pubkey]);
 
     React.useEffect(() => {
@@ -5223,21 +7227,24 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
       setLoaded(false);
       setError("");
       setNotice("");
-      void Promise.all([
-        manager.getConfig(agent.pubkey).then((meta) => {
+      void manager
+        .getConfig(agent.pubkey)
+        .then(async (meta) => {
           if (!alive) return;
           const norm = normalizeStandaloneConfig(meta);
           setSaved(norm);
           setDraft(norm);
+          setActiveToolKeys(Array.isArray(meta.toolKeys) ? meta.toolKeys : []);
           setLoaded(true);
-        }),
-        refreshState(),
-      ]).catch((err) => {
-        if (alive) {
-          setError(errorMessage(err));
-          setLoaded(true);
-        }
-      });
+          await refreshState(norm.hostId);
+        })
+        .catch(async (err) => {
+          if (alive) {
+            setError(errorMessage(err));
+            setLoaded(true);
+            await refreshState().catch(() => undefined);
+          }
+        });
       return () => {
         alive = false;
       };
@@ -5282,8 +7289,9 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
         const norm = normalizeStandaloneConfig(updated);
         setSaved(norm);
         setDraft(norm);
+        setActiveToolKeys(Array.isArray(updated.toolKeys) ? updated.toolKeys : []);
         setNotice("Saved settings and restarted standalone container.");
-        await refreshState();
+        await refreshState(norm.hostId);
       } catch (err) {
         setError(errorMessage(err));
       } finally {
@@ -5297,17 +7305,32 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
       setNotice("");
       try {
         if (action === "stop") {
-          await manager.stopContainer(agent.pubkey);
+          await manager.stopContainer(agent.pubkey, undefined, activeHost.id);
           setNotice("Stopped standalone container.");
         } else {
-          await manager.restartContainer(agent.pubkey);
+          await manager.restartContainer(agent.pubkey, undefined, activeHost.id);
           setNotice("Started standalone container.");
         }
-        await refreshState();
+        await refreshState(activeHost.id);
       } catch (err) {
         setError(errorMessage(err));
       } finally {
         setBusyAction(false);
+      }
+    };
+
+    const handlePullImage = async () => {
+      setPulling(true);
+      setError("");
+      setNotice("");
+      try {
+        await manager.pullImage(draft.image, activeHost.id);
+        setNotice(`Pulled ${draft.image} on ${activeHost.name}.`);
+        await refreshState(activeHost.id);
+      } catch (err) {
+        setError(errorMessage(err));
+      } finally {
+        setPulling(false);
       }
     };
 
@@ -5330,8 +7353,12 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
         },
         h(
           "div",
-          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" } },
-          h("strong", { style: { fontSize: "0.875rem" } }, `Container: ${names.containerName}`),
+          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+          h(
+            "strong",
+            { style: { fontSize: "0.875rem" } },
+            `Container: ${names.containerName}${activeHost.builtin ? "" : ` · ${activeHost.name}`}`,
+          ),
           h(
             "span",
             {
@@ -5348,6 +7375,14 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
               : `Stopped (${containerStatus.status})`,
           ),
         ),
+        !activeHost.builtin &&
+          h(
+            "span",
+            { style: { fontSize: "0.75rem", opacity: 0.72 } },
+            activeHost.kind === "daemon"
+              ? `Hivepod Daemon: ${activeHost.displayHost}${activeHost.user?.role ? ` (${activeHost.user.role})` : ""}`
+              : `Remote Docker host: ${activeHost.dockerHost}`,
+          ),
         h(
           "div",
           { style: { display: "flex", flexWrap: "wrap", gap: "8px" } },
@@ -5360,7 +7395,7 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
             btn("Stop container", () => void handleContainerAction("stop"), {
               disabled: saving || busyAction,
             }),
-          btn("Refresh status", () => void refreshState(), { disabled: saving || busyAction }),
+          btn("Refresh status", () => void refreshState(activeHost.id), { disabled: saving || busyAction }),
         ),
       ),
       wrapField(
@@ -5466,16 +7501,24 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
           h("option", { value: "channel" }, "One session per channel"),
         ),
       ),
+      h(ToolSelectorCard, {
+        hostId: activeHost.id,
+        enabledTools: draft.enabledTools,
+        activeToolKeys,
+        disabled: !loaded || saving,
+        onChange: (enabledTools) => setDraft({ ...draft, enabledTools }),
+      }),
       h(StandaloneLoginCard, {
         runtimeKey: draft.runtime,
         config: draft,
+        hostId: activeHost.id,
         targetHomeVol: names.homeVol,
         targetWorkspaceVol: names.workspaceVol,
         seedVolume: draft.authVolume,
         disabled: !loaded || saving,
         onSignedIn: async () => {
-          await manager.restartContainer(agent.pubkey).catch(() => undefined);
-          await refreshState();
+          await manager.restartContainer(agent.pubkey, undefined, activeHost.id).catch(() => undefined);
+          await refreshState(activeHost.id);
           await refreshModels(true);
         },
       }),
@@ -5487,8 +7530,8 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
         },
         h(
           "div",
-          { style: { display: "flex", justifyContent: "space-between", alignItems: "center" } },
-          h("strong", { style: { fontSize: "0.875rem" } }, "Docker Sandbox"),
+          { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+          h("strong", { style: { fontSize: "0.875rem" } }, `Docker Sandbox · ${activeHost.name}`),
           h(
             "span",
             { style: { fontSize: "0.75rem", opacity: 0.8 } },
@@ -5501,18 +7544,26 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
         ),
         wrapField(
           "Sandbox image",
-          "Built from the buzz-agent Dockerfile (default: buzz-agent-sandbox:latest).",
-          h("input", {
-            type: "text",
-            value: draft.image,
-            disabled: !loaded || saving,
-            style: selectStyle,
-            onChange: (e) => setDraft({ ...draft, image: e.target.value }),
-          }),
+          `Image on ${activeHost.name} (e.g. ${DEFAULT_REMOTE_IMAGE} or ${DEFAULT_LOCAL_IMAGE}).`,
+          h(
+            "div",
+            { style: { display: "flex", gap: "8px", alignItems: "center" } },
+            h("input", {
+              type: "text",
+              value: draft.image,
+              disabled: !loaded || saving,
+              style: { ...selectStyle, flex: 1 },
+              onChange: (e) => setDraft({ ...draft, image: e.target.value }),
+            }),
+            draft.image.includes("/") &&
+              btn(pulling ? "Pulling…" : "Pull image", () => void handlePullImage(), {
+                disabled: !loaded || saving || pulling,
+              }),
+          ),
         ),
         wrapField(
           "Auth seed volume",
-          "Optional Docker volume whose runtime credentials are copied into this agent's isolated home volume.",
+          `Optional Docker volume on ${activeHost.name} whose runtime credentials are copied into this agent's isolated home volume.`,
           h(
             "select",
             {
@@ -5525,18 +7576,19 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
             ...volumes.map((v) => h("option", { key: v, value: v }, v)),
           ),
         ),
-        wrapField(
-          "Tools env file (optional)",
-          "Absolute host path to a KEY=VALUE env file (mounted read-only at /etc/buzz/tools.env) for GH_TOKEN, AWS_*, SENTRY_AUTH_TOKEN, GRAFANA_*, ALCHEMY_ACCESS_KEY, etc.",
-          h("input", {
-            type: "text",
-            value: draft.envFile,
-            disabled: !loaded || saving,
-            placeholder: "/path/to/agents/tools.env",
-            style: selectStyle,
-            onChange: (e) => setDraft({ ...draft, envFile: e.target.value }),
-          }),
-        ),
+        activeHost.kind !== "daemon" &&
+          wrapField(
+            "Legacy host Tools env file (optional)",
+            "Optional absolute host path mounted at /etc/buzz/tools.env. Prefer Tools & Credentials above instead.",
+            h("input", {
+              type: "text",
+              value: draft.envFile,
+              disabled: !loaded || saving,
+              placeholder: "/path/to/agents/tools.env",
+              style: selectStyle,
+              onChange: (e) => setDraft({ ...draft, envFile: e.target.value }),
+            }),
+          ),
         h(
           "div",
           { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" } },
@@ -5566,7 +7618,7 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
         h(
           "p",
           { style: { fontSize: "0.75rem", opacity: 0.7, margin: 0 } },
-          `Isolated volumes: ${names.workspaceVol} (/workspace), ${names.homeVol} (/home/agent).`,
+          `Isolated volumes on ${activeHost.name}: ${names.workspaceVol} (/workspace), ${names.homeVol} (/home/agent).`,
         ),
       ),
       h(
@@ -5620,7 +7672,9 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
             : cached?.respondTo === "nobody"
               ? "Paused"
               : "Anyone";
-      return `${rtLabel} · ${accessLabel} · Always-On`;
+      const host = cached?.hostId ? manager.getHost(cached.hostId) : LOCAL_HOST;
+      const hostLabel = host.builtin ? "Always-On" : host.name;
+      return `${rtLabel} · ${accessLabel} · ${hostLabel}`;
     },
     Create,
     CreateConfiguration,
@@ -5652,6 +7706,1216 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
       remove: (input) => manager.remove(input),
     },
   });
+
+  function HivepodHostsPanel({ btn, wrapField }) {
+    useManagerVersion();
+    const ui = ctx.reflect.get("ui");
+    const hosts = manager.listHosts();
+    const [statuses, setStatuses] = React.useState({});
+    const [pullingId, setPullingId] = React.useState("");
+    const [pullLog, setPullLog] = React.useState("");
+    const [connectInput, setConnectInput] = React.useState("");
+    const [pairingCodeInput, setPairingCodeInput] = React.useState("");
+    const [daemonLabel, setDaemonLabel] = React.useState("");
+    const [connecting, setConnecting] = React.useState(false);
+    const [nameInput, setNameInput] = React.useState("");
+    const [endpointInput, setEndpointInput] = React.useState("");
+    const [imageInput, setImageInput] = React.useState(DEFAULT_REMOTE_IMAGE);
+    const [formError, setFormError] = React.useState("");
+    const [formNotice, setFormNotice] = React.useState("");
+
+    const probeHost = React.useCallback(async (host) => {
+      setStatuses((prev) => ({
+        ...prev,
+        [host.id]: { ...(prev[host.id] || {}), checking: true },
+      }));
+      const info = await manager.checkDockerStatus(host.id).catch((err) => ({
+        ok: false,
+        version: null,
+        images: [],
+        volumes: [],
+        error: errorMessage(err),
+      }));
+      setStatuses((prev) => ({
+        ...prev,
+        [host.id]: { checking: false, ...info },
+      }));
+    }, []);
+
+    const hostsKey = hosts.map((x) => `${x.id}:${x.kind}:${x.wsUrl || x.dockerHost || ""}`).join(",");
+    React.useEffect(() => {
+      for (const host of manager.listHosts()) {
+        void probeHost(host);
+      }
+    }, [hostsKey, probeHost]);
+
+    const onConnectDaemon = async (e) => {
+      e.preventDefault();
+      setFormError("");
+      setFormNotice("");
+      setConnecting(true);
+      try {
+        const saved = await manager.connectDaemonHost({
+          connectInput,
+          code: pairingCodeInput,
+          name: daemonLabel,
+        });
+        setConnectInput("");
+        setPairingCodeInput("");
+        setDaemonLabel("");
+        setFormNotice(
+          `Connected to ${saved.name} (${saved.displayHost}) as ${saved.user?.role || "user"} (${(saved.user?.npub || "").slice(0, 18)}…).`,
+        );
+        await probeHost(saved);
+      } catch (err) {
+        setFormError(errorMessage(err));
+      } finally {
+        setConnecting(false);
+      }
+    };
+
+    const onAddSshHost = async (e) => {
+      e.preventDefault();
+      setFormError("");
+      setFormNotice("");
+      try {
+        const saved = manager.upsertHost({
+          name: nameInput,
+          dockerHost: endpointInput,
+          defaultImage: imageInput,
+        });
+        setNameInput("");
+        setEndpointInput("");
+        setImageInput(DEFAULT_REMOTE_IMAGE);
+        setFormNotice(`Saved SSH Docker host '${saved.name}' (${saved.dockerHost}). Testing connection…`);
+        await probeHost(saved);
+      } catch (err) {
+        setFormError(errorMessage(err));
+      }
+    };
+
+    const onPull = async (host) => {
+      setPullingId(host.id);
+      setPullLog(`Pulling ${host.defaultImage} on ${host.name}…\n`);
+      setFormError("");
+      setFormNotice("");
+      try {
+        await manager.pullImage(host.defaultImage, host.id, {
+          onProgress: (chunk) => {
+            setPullLog((prev) => (prev + chunk).slice(-3000));
+          },
+        });
+        setFormNotice(`Pulled ${host.defaultImage} on ${host.name}.`);
+        await probeHost(host);
+      } catch (err) {
+        setFormError(errorMessage(err));
+      } finally {
+        setPullingId("");
+      }
+    };
+
+    return h(
+      "div",
+      { style: { display: "grid", gap: "var(--space-3, 12px)" } },
+      h(
+        "p",
+        { style: { fontSize: "0.82rem", opacity: 0.8, margin: 0 } },
+        "Connect to a self-hosted Hivepod Daemon (no SSH or local Docker required, role-based Nostr access) or run agents on Local Docker.",
+      ),
+      formError &&
+        h("p", { role: "alert", style: { color: "var(--color-danger, #e5534b)", fontSize: "0.82rem", margin: 0 } }, formError),
+      formNotice &&
+        h("p", { style: { color: "var(--color-success, #3fb950)", fontSize: "0.82rem", margin: 0 } }, formNotice),
+      ...hosts.map((host) => {
+        const st = statuses[host.id];
+        const hasImage = Boolean(st?.images?.includes(host.defaultImage));
+        const canPull =
+          host.defaultImage.includes("/") &&
+          (host.kind !== "daemon" || host.user?.role === "admin");
+        const subtitle =
+          host.kind === "daemon"
+            ? `Daemon · ${host.displayHost} · ${host.user?.role || "user"}${host.user?.npub ? ` (${host.user.npub.slice(0, 14)}…)` : ""}`
+            : `${host.dockerHost || "local socket"} · ${host.defaultImage}`;
+        return h(
+          "div",
+          {
+            key: host.id,
+            className: "ui-card",
+            style: { padding: "var(--space-3, 12px)", display: "grid", gap: "6px" },
+          },
+          h(
+            "div",
+            { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+            h(
+              "div",
+              { style: { display: "grid", gap: "2px" } },
+              h("strong", { style: { fontSize: "0.9rem" } }, host.name),
+              h("span", { style: { fontSize: "0.75rem", opacity: 0.72, fontFamily: "monospace" } }, subtitle),
+            ),
+            h(
+              "span",
+              {
+                style: {
+                  fontSize: "0.75rem",
+                  fontWeight: 600,
+                  color: st?.checking
+                    ? "inherit"
+                    : st?.ok
+                      ? "var(--color-success, #3fb950)"
+                      : "var(--color-danger, #e5534b)",
+                },
+              },
+              !st || st.checking
+                ? "Checking…"
+                : st.ok
+                  ? `Docker ${st.version} · ${hasImage ? "Image ready" : "Image missing"}`
+                  : "Unreachable",
+            ),
+          ),
+          st &&
+            !st.checking &&
+            !st.ok &&
+            st.error &&
+            h("p", { style: { fontSize: "0.75rem", color: "var(--color-danger, #e5534b)", margin: 0 } }, st.error),
+          h(
+            "div",
+            { style: { display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "2px" } },
+            btn("Test", () => void probeHost(host), { disabled: Boolean(st?.checking) }),
+            canPull &&
+              btn(
+                pullingId === host.id ? "Pulling…" : hasImage ? "Update image" : "Pull image",
+                () => void onPull(host),
+                { disabled: Boolean(pullingId), variant: !hasImage && st?.ok ? "prominent" : undefined },
+              ),
+            !host.builtin &&
+              btn(
+                host.kind === "daemon" ? "Disconnect" : "Remove",
+                () =>
+                  host.kind === "daemon"
+                    ? void manager.disconnectDaemonHost(host.id)
+                    : manager.removeHost(host.id),
+                { disabled: Boolean(pullingId) },
+              ),
+          ),
+        );
+      }),
+      pullLog &&
+        h(
+          "pre",
+          {
+            className: "ui-card",
+            style: {
+              margin: 0,
+              padding: "10px",
+              maxHeight: "180px",
+              overflow: "auto",
+              fontSize: "0.72rem",
+              whiteSpace: "pre-wrap",
+            },
+          },
+          pullLog,
+        ),
+      h(
+        "form",
+        {
+          onSubmit: onConnectDaemon,
+          className: "ui-card",
+          style: { padding: "var(--space-3, 12px)", display: "grid", gap: "10px" },
+        },
+        h("strong", { style: { fontSize: "0.875rem" } }, "Connect to Hivepod Daemon"),
+        wrapField(
+          "Pairing link or Daemon URL",
+          "Paste the one-time hivepod://host?code=... link from your server logs or Admin invite.",
+          h("input", {
+            type: "text",
+            value: connectInput,
+            disabled: connecting,
+            placeholder: "hivepod://hivepod.slopworks.xyz?code=HIVE-...",
+            style: { ...selectStyle, fontFamily: "monospace", fontSize: "0.8rem" },
+            onChange: (e) => setConnectInput(e.target.value),
+          }),
+        ),
+        !connectInput.includes("code=") &&
+          wrapField(
+            "Pairing code (if not in link)",
+            undefined,
+            h("input", {
+              type: "text",
+              value: pairingCodeInput,
+              disabled: connecting,
+              placeholder: "HIVE-XXXX-XXXX-XXXX-XXXX",
+              style: { ...selectStyle, fontFamily: "monospace", fontSize: "0.8rem" },
+              onChange: (e) => setPairingCodeInput(e.target.value),
+            }),
+          ),
+        wrapField(
+          "Label (optional)",
+          "Override the display name shown in Buzz.",
+          h("input", {
+            type: "text",
+            value: daemonLabel,
+            disabled: connecting,
+            placeholder: "slopworks",
+            style: selectStyle,
+            onChange: (e) => setDaemonLabel(e.target.value),
+          }),
+        ),
+        h(
+          "div",
+          null,
+          ui?.Button
+            ? h(
+                ui.Button,
+                { type: "submit", size: "sm", variant: "prominent", disabled: connecting || !connectInput.trim() },
+                connecting ? "Connecting…" : "Connect Daemon",
+              )
+            : h(
+                "button",
+                { type: "submit", disabled: connecting || !connectInput.trim() },
+                connecting ? "Connecting…" : "Connect Daemon",
+              ),
+        ),
+      ),
+      h(
+        "details",
+        { className: "ui-card", style: { padding: "var(--space-3, 12px)" } },
+        h(
+          "summary",
+          { style: { cursor: "pointer", fontSize: "0.84rem", fontWeight: 500 } },
+          "Advanced: Add Remote Docker Host over SSH (no daemon)",
+        ),
+        h(
+          "form",
+          {
+            onSubmit: onAddSshHost,
+            style: { display: "grid", gap: "10px", marginTop: "10px" },
+          },
+          wrapField(
+            "Name",
+            "Friendly label shown in the New Agent host picker.",
+            h("input", {
+              type: "text",
+              value: nameInput,
+              placeholder: "slopworks-ssh",
+              style: selectStyle,
+              onChange: (e) => setNameInput(e.target.value),
+            }),
+          ),
+          wrapField(
+            "SSH Target",
+            "SSH config alias or user@host (requires passwordless SSH and Docker access).",
+            h("input", {
+              type: "text",
+              value: endpointInput,
+              placeholder: "slopworks  or  slop@slopworks.xyz",
+              style: selectStyle,
+              onChange: (e) => setEndpointInput(e.target.value),
+            }),
+          ),
+          wrapField(
+            "Default Image",
+            undefined,
+            h("input", {
+              type: "text",
+              value: imageInput,
+              placeholder: DEFAULT_REMOTE_IMAGE,
+              style: selectStyle,
+              onChange: (e) => setImageInput(e.target.value),
+            }),
+          ),
+          h(
+            "div",
+            null,
+            ui?.Button
+              ? h(ui.Button, { type: "submit", size: "sm" }, "Add SSH Host")
+              : h("button", { type: "submit" }, "Add SSH Host"),
+          ),
+        ),
+      ),
+    );
+  }
+
+  function HivepodUsersPanel({ btn, wrapField }) {
+    useManagerVersion();
+    const ui = ctx.reflect.get("ui");
+    const adminDaemons = manager.listHosts().filter((x) => x.kind === "daemon" && x.user?.role === "admin");
+    const [selectedHostId, setSelectedHostId] = React.useState(adminDaemons[0]?.id || "");
+    const activeHost = adminDaemons.find((x) => x.id === selectedHostId) || adminDaemons[0] || null;
+    const [users, setUsers] = React.useState([]);
+    const [invites, setInvites] = React.useState([]);
+    const [loading, setLoading] = React.useState(false);
+    const [busy, setBusy] = React.useState(false);
+    const [pubkeyInput, setPubkeyInput] = React.useState("");
+    const [labelInput, setLabelInput] = React.useState("");
+    const [roleInput, setRoleInput] = React.useState("user");
+    const [latestInvite, setLatestInvite] = React.useState("");
+    const [notice, setNotice] = React.useState("");
+    const [error, setError] = React.useState("");
+
+    const reload = React.useCallback(async () => {
+      if (!activeHost) return;
+      setLoading(true);
+      setError("");
+      try {
+        const res = await manager.daemonListUsers(activeHost.id);
+        setUsers(Array.isArray(res?.users) ? res.users : []);
+        setInvites(Array.isArray(res?.invites) ? res.invites : []);
+      } catch (err) {
+        setError(errorMessage(err));
+      } finally {
+        setLoading(false);
+      }
+    }, [activeHost?.id]);
+
+    React.useEffect(() => {
+      void reload();
+    }, [reload]);
+
+    if (!activeHost) {
+      return h(
+        "div",
+        { className: "ui-card", style: { padding: "var(--space-3, 12px)", display: "grid", gap: "6px" } },
+        h("strong", { style: { fontSize: "0.875rem" } }, "No Admin Daemon Connected"),
+        h(
+          "p",
+          { style: { fontSize: "0.82rem", opacity: 0.78, margin: 0 } },
+          "Connect to a Hivepod Daemon as an Admin in the Hosts tab to manage which Nostr users (Admins & Users) can deploy and manage bots on that server.",
+        ),
+      );
+    }
+
+    const onAddAndInvite = async (e) => {
+      e.preventDefault();
+      setBusy(true);
+      setError("");
+      setNotice("");
+      setLatestInvite("");
+      try {
+        const inv = await manager.daemonCreateInvite(activeHost.id, {
+          pubkey: pubkeyInput,
+          role: roleInput,
+          label: labelInput,
+        });
+        setPubkeyInput("");
+        setLabelInput("");
+        setLatestInvite(inv.connectUri);
+        await copyText(inv.connectUri).catch(() => undefined);
+        setNotice(`Added ${inv.role} and copied 1-time invite link to clipboard!`);
+        await reload();
+      } catch (err) {
+        setError(errorMessage(err));
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const handleCopyInvite = async (u) => {
+      setBusy(true);
+      setError("");
+      setNotice("");
+      try {
+        const inv = await manager.daemonCreateInvite(activeHost.id, {
+          pubkey: u.pubkey,
+          role: u.role,
+          label: u.label,
+        });
+        setLatestInvite(inv.connectUri);
+        await copyText(inv.connectUri).catch(() => undefined);
+        setNotice(`Copied fresh 1-time invite link for ${u.label || u.npub.slice(0, 16) + "…"}.`);
+        await reload();
+      } catch (err) {
+        setError(errorMessage(err));
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const handleRoleChange = async (u, nextRole) => {
+      setBusy(true);
+      setError("");
+      setNotice("");
+      try {
+        await manager.daemonUpsertUser(activeHost.id, {
+          pubkey: u.pubkey,
+          role: nextRole,
+          label: u.label,
+        });
+        setNotice(`Updated ${u.label || u.npub.slice(0, 16) + "…"} to ${nextRole}.`);
+        await reload();
+      } catch (err) {
+        setError(errorMessage(err));
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const handleRemove = async (u) => {
+      setBusy(true);
+      setError("");
+      setNotice("");
+      try {
+        await manager.daemonRemoveUser(activeHost.id, u.pubkey);
+        setNotice(`Removed ${u.label || u.npub.slice(0, 16) + "…"} and revoked their sessions.`);
+        await reload();
+      } catch (err) {
+        setError(errorMessage(err));
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    return h(
+      "div",
+      { style: { display: "grid", gap: "var(--space-3, 12px)" } },
+      h(
+        "p",
+        { style: { fontSize: "0.82rem", opacity: 0.8, margin: 0 } },
+        "Control which Nostr pubkeys can manage bots on this daemon. Admins manage users, shared tools, and all bots; Users can create and manage only their own bots using shared tools without seeing raw tokens.",
+      ),
+      adminDaemons.length > 1 &&
+        wrapField(
+          "Daemon",
+          undefined,
+          h(
+            "select",
+            {
+              value: activeHost.id,
+              style: selectStyle,
+              onChange: (e) => setSelectedHostId(e.target.value),
+            },
+            ...adminDaemons.map((d) => h("option", { key: d.id, value: d.id }, hostDisplayLabel(d))),
+          ),
+        ),
+      error &&
+        h("p", { role: "alert", style: { color: "var(--color-danger, #e5534b)", fontSize: "0.82rem", margin: 0 } }, error),
+      notice &&
+        h("p", { style: { color: "var(--color-success, #3fb950)", fontSize: "0.82rem", margin: 0 } }, notice),
+      latestInvite &&
+        h(
+          "div",
+          { className: "ui-card", style: { padding: "10px", display: "grid", gap: "6px" } },
+          h("strong", { style: { fontSize: "0.8rem" } }, "One-time invite link (send via Buzz DM):"),
+          h(
+            "div",
+            { style: { display: "flex", gap: "6px", alignItems: "center" } },
+            h(
+              "code",
+              {
+                style: {
+                  flex: 1,
+                  fontSize: "0.74rem",
+                  padding: "4px 8px",
+                  borderRadius: "6px",
+                  background: "rgba(128,128,128,0.15)",
+                  overflowX: "auto",
+                },
+              },
+              latestInvite,
+            ),
+            btn("Copy", () => void copyText(latestInvite)),
+          ),
+        ),
+      h(
+        "form",
+        {
+          onSubmit: onAddAndInvite,
+          className: "ui-card",
+          style: { padding: "var(--space-3, 12px)", display: "grid", gap: "10px" },
+        },
+        h("strong", { style: { fontSize: "0.875rem" } }, `Add Nostr User to ${activeHost.name}`),
+        wrapField(
+          "Nostr Public Key",
+          "npub1... or 64-char hex pubkey.",
+          h("input", {
+            type: "text",
+            value: pubkeyInput,
+            disabled: busy,
+            placeholder: "npub1...",
+            style: { ...selectStyle, fontFamily: "monospace", fontSize: "0.8rem" },
+            onChange: (e) => setPubkeyInput(e.target.value),
+          }),
+        ),
+        h(
+          "div",
+          { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" } },
+          wrapField(
+            "Label (optional)",
+            undefined,
+            h("input", {
+              type: "text",
+              value: labelInput,
+              disabled: busy,
+              placeholder: "Alice",
+              style: selectStyle,
+              onChange: (e) => setLabelInput(e.target.value),
+            }),
+          ),
+          wrapField(
+            "Role",
+            undefined,
+            h(
+              "select",
+              {
+                value: roleInput,
+                disabled: busy,
+                style: selectStyle,
+                onChange: (e) => setRoleInput(e.target.value),
+              },
+              h("option", { value: "user" }, "User (own bots only)"),
+              h("option", { value: "admin" }, "Admin (full server control)"),
+            ),
+          ),
+        ),
+        h(
+          "div",
+          null,
+          ui?.Button
+            ? h(
+                ui.Button,
+                { type: "submit", size: "sm", variant: "prominent", disabled: busy || !pubkeyInput.trim() },
+                "Add & Copy Invite",
+              )
+            : h("button", { type: "submit", disabled: busy || !pubkeyInput.trim() }, "Add & Copy Invite"),
+        ),
+      ),
+      h(
+        "div",
+        { style: { display: "flex", justifyContent: "space-between", alignItems: "center" } },
+        h("strong", { style: { fontSize: "0.85rem" } }, `Authorized Users (${users.length})`),
+        btn(loading ? "Refreshing…" : "Refresh", () => void reload(), { disabled: loading }),
+      ),
+      ...users.map((u) =>
+        h(
+          "div",
+          {
+            key: u.pubkey,
+            className: "ui-card",
+            style: { padding: "var(--space-3, 12px)", display: "grid", gap: "6px" },
+          },
+          h(
+            "div",
+            { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+            h(
+              "div",
+              { style: { display: "grid", gap: "2px" } },
+              h(
+                "strong",
+                { style: { fontSize: "0.875rem" } },
+                `${u.label || "Unnamed"}${u.bootstrap ? " · env" : ""}`,
+              ),
+              h("span", { style: { fontSize: "0.74rem", opacity: 0.72, fontFamily: "monospace" } }, u.npub),
+            ),
+            h(
+              "span",
+              {
+                style: {
+                  fontSize: "0.75rem",
+                  fontWeight: 600,
+                  color: u.role === "admin" ? "var(--color-success, #3fb950)" : "inherit",
+                },
+              },
+              u.role === "admin" ? "Admin" : "User",
+            ),
+          ),
+          h(
+            "div",
+            { style: { display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" } },
+            btn("Copy Invite", () => void handleCopyInvite(u), { disabled: busy }),
+            !u.bootstrap &&
+              btn(
+                u.role === "admin" ? "Make User" : "Make Admin",
+                () => void handleRoleChange(u, u.role === "admin" ? "user" : "admin"),
+                { disabled: busy },
+              ),
+            !u.bootstrap &&
+              btn("Remove", () => void handleRemove(u), { disabled: busy }),
+          ),
+        ),
+      ),
+      invites.length > 0 &&
+        h(
+          "div",
+          { style: { display: "grid", gap: "6px" } },
+          h("strong", { style: { fontSize: "0.82rem", opacity: 0.85 } }, `Pending Invites (${invites.length})`),
+          ...invites.map((inv) =>
+            h(
+              "div",
+              {
+                key: inv.id,
+                className: "ui-card",
+                style: { padding: "8px 10px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" },
+              },
+              h(
+                "span",
+                { style: { fontSize: "0.75rem", fontFamily: "monospace" } },
+                `${inv.role} · ${inv.label || inv.npub.slice(0, 20) + "…"} · expires ${formatTime(inv.expiresAt)}`,
+              ),
+              btn("Revoke", async () => {
+                await manager.daemonRevokeInvite(activeHost.id, inv.id);
+                await reload();
+              }, { disabled: busy }),
+            ),
+          ),
+        ),
+    );
+  }
+
+  function HivepodToolsPanel({ btn, wrapField }) {
+    useManagerVersion();
+    const hosts = manager.listHosts();
+    const daemons = hosts.filter((x) => x.kind === "daemon");
+    const [selectedHostId, setSelectedHostId] = React.useState(daemons[0]?.id || "local");
+    const activeHost = manager.getHost(selectedHostId);
+    const isDaemon = activeHost.kind === "daemon";
+    const isReadOnlyUser = isDaemon && activeHost.user?.role !== "admin";
+
+    const [remoteSummary, setRemoteSummary] = React.useState([]);
+    const [remoteTools, setRemoteTools] = React.useState({});
+    const [loading, setLoading] = React.useState(false);
+    const [expandedId, setExpandedId] = React.useState("");
+    const [drafts, setDrafts] = React.useState({});
+    const [revealed, setRevealed] = React.useState({});
+    const [showImport, setShowImport] = React.useState(false);
+    const [importText, setImportText] = React.useState("");
+    const [notice, setNotice] = React.useState("");
+    const [error, setError] = React.useState("");
+
+    const loadTools = React.useCallback(async () => {
+      if (!isDaemon) {
+        setRemoteSummary([]);
+        setRemoteTools({});
+        return;
+      }
+      setLoading(true);
+      setError("");
+      try {
+        if (isReadOnlyUser) {
+          const sum = await manager.getToolsSummaryForHost(activeHost.id);
+          setRemoteSummary(sum);
+          setRemoteTools({});
+        } else {
+          const res = await manager.daemonGetTools(activeHost.id);
+          setRemoteSummary(Array.isArray(res?.summary) ? res.summary : []);
+          setRemoteTools(res?.tools && typeof res.tools === "object" ? res.tools : {});
+        }
+      } catch (err) {
+        setError(errorMessage(err));
+      } finally {
+        setLoading(false);
+      }
+    }, [activeHost.id, isDaemon, isReadOnlyUser]);
+
+    React.useEffect(() => {
+      setExpandedId("");
+      setNotice("");
+      void loadTools();
+    }, [loadTools]);
+
+    const getStoredEntries = (toolId) =>
+      isDaemon ? { ...(remoteTools[toolId] || {}) } : manager.getToolEntries(toolId);
+
+    const isConfigured = (toolId) => {
+      if (isDaemon) {
+        return Boolean(remoteSummary.find((s) => s.id === toolId)?.configured);
+      }
+      return manager.isToolConfigured(toolId);
+    };
+
+    const keyCountFor = (toolId) => {
+      if (isDaemon) {
+        return Number(remoteSummary.find((s) => s.id === toolId)?.keyCount) || 0;
+      }
+      return Object.keys(manager.getToolEntries(toolId)).length;
+    };
+
+    const openEditor = (def) => {
+      if (isReadOnlyUser) return;
+      if (expandedId === def.id) {
+        setExpandedId("");
+        return;
+      }
+      const existing = getStoredEntries(def.id);
+      setDrafts((prev) => ({
+        ...prev,
+        [def.id]: def.freeform ? serializeEnvEntries(existing) : existing,
+      }));
+      setExpandedId(def.id);
+      setNotice("");
+      setError("");
+    };
+
+    const saveTool = async (def) => {
+      setError("");
+      const raw = drafts[def.id];
+      const entries = def.freeform ? parseEnvText(asString(raw)) : raw || {};
+      try {
+        if (isDaemon) {
+          await manager.daemonSetTool(activeHost.id, def.id, entries);
+          await loadTools();
+        } else {
+          manager.setToolEntries(def.id, entries);
+        }
+        setNotice(`Saved ${def.title} credentials${isDaemon ? ` on ${activeHost.name}` : ""}.`);
+        setExpandedId("");
+      } catch (err) {
+        setError(errorMessage(err));
+      }
+    };
+
+    const handleImport = async () => {
+      setError("");
+      try {
+        const res = isDaemon
+          ? await manager.daemonImportEnv(activeHost.id, importText)
+          : manager.importEnvSnippet(importText);
+        if (!res.importedCount) {
+          setError("No valid KEY=VALUE entries found.");
+          return;
+        }
+        if (isDaemon) await loadTools();
+        setImportText("");
+        setShowImport(false);
+        setNotice(
+          `Imported ${res.importedCount} keys into ${res.toolIds.join(", ")}${isDaemon ? ` on ${activeHost.name}` : ""}.`,
+        );
+      } catch (err) {
+        setError(errorMessage(err));
+      }
+    };
+
+    return h(
+      "div",
+      { style: { display: "grid", gap: "var(--space-3, 12px)" } },
+      wrapField(
+        "Target Host",
+        isDaemon
+          ? isReadOnlyUser
+            ? `Shared tools on ${activeHost.name} are managed by Admins. You can enable them on your bots without viewing raw tokens.`
+            : `Credentials are stored on ${activeHost.name} (mode 0600, never in browser storage) and shared securely with authorized users.`
+          : "Credentials are written directly into each local/SSH agent's Docker volume (~/.config/buzz-sandbox/tools.env, mode 0600).",
+        h(
+          "select",
+          {
+            value: activeHost.id,
+            style: selectStyle,
+            onChange: (e) => setSelectedHostId(e.target.value),
+          },
+          ...hosts.map((host) => h("option", { key: host.id, value: host.id }, hostDisplayLabel(host))),
+        ),
+      ),
+      !isReadOnlyUser &&
+        h(
+          "div",
+          { style: { display: "flex", justifyContent: "flex-end", gap: "8px" } },
+          btn(showImport ? "Hide import" : "Paste .env snippet", () => setShowImport((v) => !v)),
+        ),
+      error &&
+        h("p", { role: "alert", style: { color: "var(--color-danger, #e5534b)", fontSize: "0.82rem", margin: 0 } }, error),
+      notice &&
+        h("p", { style: { color: "var(--color-success, #3fb950)", fontSize: "0.82rem", margin: 0 } }, notice),
+      loading &&
+        h("p", { style: { fontSize: "0.8rem", opacity: 0.72, margin: 0 } }, "Loading server tools…"),
+      showImport &&
+        !isReadOnlyUser &&
+        h(
+          "div",
+          { className: "ui-card", style: { padding: "var(--space-3, 12px)", display: "grid", gap: "8px" } },
+          h("strong", { style: { fontSize: "0.85rem" } }, "Import from .env snippet"),
+          h(
+            "p",
+            { style: { fontSize: "0.76rem", opacity: 0.78, margin: 0 } },
+            "Paste KEY=VALUE lines. Known keys route to GitHub, Sentry, Grafana, AWS, Alchemy, or Model API Keys; other keys go to Custom Variables.",
+          ),
+          h("textarea", {
+            value: importText,
+            placeholder: "GH_TOKEN=ghp_...\nSENTRY_AUTH_TOKEN=sntrys_...\nGRAFANA_URL=https://...\nGRAFANA_SERVICE_ACCOUNT_TOKEN=glsa_...",
+            style: { ...textareaStyle, fontFamily: "monospace", fontSize: "0.78rem" },
+            onChange: (e) => setImportText(e.target.value),
+          }),
+          h(
+            "div",
+            { style: { display: "flex", gap: "8px" } },
+            btn("Import keys", () => void handleImport(), { variant: "prominent", disabled: !importText.trim() }),
+            btn("Cancel", () => {
+              setShowImport(false);
+              setImportText("");
+            }),
+          ),
+        ),
+      ...TOOL_DEFINITIONS.map((def) => {
+        const configured = isConfigured(def.id);
+        const keyCount = keyCountFor(def.id);
+        const isOpen = !isReadOnlyUser && expandedId === def.id;
+        const draftVal = drafts[def.id];
+
+        return h(
+          "div",
+          {
+            key: def.id,
+            className: "ui-card",
+            style: { padding: "var(--space-3, 12px)", display: "grid", gap: "8px" },
+          },
+          h(
+            "div",
+            { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+            h(
+              "div",
+              { style: { display: "grid", gap: "2px" } },
+              h("strong", { style: { fontSize: "0.875rem" } }, def.title),
+              h("span", { style: { fontSize: "0.75rem", opacity: 0.72 } }, def.subtitle),
+            ),
+            h(
+              "div",
+              { style: { display: "flex", alignItems: "center", gap: "8px" } },
+              h(
+                "span",
+                {
+                  style: {
+                    fontSize: "0.75rem",
+                    fontWeight: 600,
+                    color: configured ? "var(--color-success, #3fb950)" : "inherit",
+                    opacity: configured ? 1 : 0.6,
+                  },
+                },
+                configured ? `Configured (${keyCount})` : "Not configured",
+              ),
+              !isReadOnlyUser &&
+                btn(isOpen ? "Close" : configured ? "Edit" : "Configure", () => openEditor(def)),
+            ),
+          ),
+          isOpen &&
+            h(
+              "div",
+              { style: { display: "grid", gap: "8px", paddingTop: "4px" } },
+              def.freeform
+                ? wrapField(
+                    "KEY=VALUE lines",
+                    "One KEY=VALUE per line. Reserved runtime keys (PATH, BUZZ_PRIVATE_KEY, etc.) are ignored.",
+                    h("textarea", {
+                      value: asString(draftVal),
+                      placeholder: "MY_API_KEY=...\nMY_ENDPOINT=https://...",
+                      style: { ...textareaStyle, fontFamily: "monospace", fontSize: "0.8rem" },
+                      onChange: (e) =>
+                        setDrafts((prev) => ({ ...prev, [def.id]: e.target.value })),
+                    }),
+                  )
+                : def.fields.map((field) => {
+                    const revealKey = `${def.id}:${field.key}`;
+                    const showVal = !field.secret || Boolean(revealed[revealKey]);
+                    return wrapField(
+                      field.label,
+                      undefined,
+                      h(
+                        "div",
+                        { style: { display: "flex", gap: "6px", alignItems: "center" } },
+                        h("input", {
+                          type: showVal ? "text" : "password",
+                          value: asString(draftVal?.[field.key]),
+                          placeholder: field.placeholder || "",
+                          style: { ...selectStyle, flex: 1, fontFamily: field.secret ? "monospace" : "inherit" },
+                          onChange: (e) =>
+                            setDrafts((prev) => ({
+                              ...prev,
+                              [def.id]: { ...(prev[def.id] || {}), [field.key]: e.target.value },
+                            })),
+                        }),
+                        field.secret &&
+                          btn(showVal ? "Hide" : "Show", () =>
+                            setRevealed((prev) => ({ ...prev, [revealKey]: !prev[revealKey] })),
+                          ),
+                      ),
+                    );
+                  }),
+              h(
+                "div",
+                { style: { display: "flex", gap: "8px", alignItems: "center" } },
+                btn("Save", () => void saveTool(def), { variant: "prominent" }),
+                keyCount > 0 &&
+                  btn("Clear", async () => {
+                    if (isDaemon) {
+                      await manager.daemonClearTool(activeHost.id, def.id);
+                      await loadTools();
+                    } else {
+                      manager.clearTool(def.id);
+                    }
+                    setExpandedId("");
+                    setNotice(`Cleared ${def.title} credentials.`);
+                  }),
+              ),
+            ),
+        );
+      }),
+    );
+  }
+
+  function HivepodAccountsPanel({ wrapField }) {
+    useManagerVersion();
+    const hosts = manager.listHosts();
+    const [selectedHostId, setSelectedHostId] = React.useState(hosts[0]?.id || "local");
+    const activeHost = manager.getHost(selectedHostId);
+    const readOnlyShared = activeHost.kind === "daemon" && activeHost.user?.role !== "admin";
+
+    return h(
+      "div",
+      { style: { display: "grid", gap: "var(--space-3, 12px)" } },
+      h(
+        "p",
+        { style: { fontSize: "0.82rem", opacity: 0.8, margin: 0 } },
+        "Sign in once to a shared auth volume on any host so new Hivepod agents created on that host automatically inherit your subscription credentials.",
+      ),
+      wrapField(
+        "Target Host",
+        `Shared auth volumes live on ${activeHost.name}.`,
+        h(
+          "select",
+          {
+            value: activeHost.id,
+            style: selectStyle,
+            onChange: (e) => setSelectedHostId(e.target.value),
+          },
+          ...hosts.map((host) => h("option", { key: host.id, value: host.id }, hostDisplayLabel(host))),
+        ),
+      ),
+      readOnlyShared &&
+        h(
+          "p",
+          { style: { fontSize: "0.8rem", opacity: 0.78, margin: 0 } },
+          `Shared auth volumes on ${activeHost.name} are managed by Admins. You can still sign in per agent inside each agent's Settings tab.`,
+        ),
+      ...RUNTIME_SPECS.map((spec) =>
+        h(StandaloneLoginCard, {
+          key: `${activeHost.id}:${spec.key}`,
+          runtimeKey: spec.key,
+          hostId: activeHost.id,
+          disabled: readOnlyShared,
+          config: { hostId: activeHost.id, image: activeHost.defaultImage },
+          targetHomeVol: `${spec.volPrefix}-shared_home`,
+        }),
+      ),
+    );
+  }
+
+  function HivepodAgentsPanel({ btn }) {
+    useManagerVersion();
+    const hosts = manager.listHosts();
+    const [rows, setRows] = React.useState([]);
+    const [loading, setLoading] = React.useState(true);
+    const [hostErrors, setHostErrors] = React.useState([]);
+    const [busyKey, setBusyKey] = React.useState("");
+    const nav = ctx.reflect.get("navigation");
+    const hostsKey = hosts.map((x) => `${x.id}:${x.kind}:${x.wsUrl || x.dockerHost || ""}`).join(",");
+
+    const loadAll = React.useCallback(async () => {
+      setLoading(true);
+      const collected = [];
+      const errs = [];
+      await Promise.all(
+        manager.listHosts().map(async (host) => {
+          try {
+            const items = await manager.listStandaloneContainers(host.id);
+            for (const item of items) {
+              collected.push({ ...item, hostName: host.name, hostBuiltin: host.builtin });
+            }
+          } catch (err) {
+            errs.push(`${host.name}: ${errorMessage(err)}`);
+          }
+        }),
+      );
+      collected.sort((a, b) => a.name.localeCompare(b.name));
+      setRows(collected);
+      setHostErrors(errs);
+      setLoading(false);
+    }, [hostsKey]);
+
+    React.useEffect(() => {
+      void loadAll();
+    }, [loadAll]);
+
+    const runAction = async (row, action) => {
+      const key = `${row.hostId}:${row.containerName}`;
+      setBusyKey(key);
+      try {
+        await manager.startOrRestartContainerByName(
+          row.containerName,
+          row.hostId,
+          action,
+          undefined,
+          row.pubkey,
+        );
+        await loadAll();
+      } finally {
+        setBusyKey("");
+      }
+    };
+
+    const openAgent = (pubkey) => {
+      if (!pubkey || !nav?.open) return;
+      void nav.open({
+        version: 1,
+        kind: "page",
+        pluginId: "buzz.agents",
+        pageId: "agents",
+        route: { version: 1, params: pubkey },
+      });
+    };
+
+    return h(
+      "div",
+      { style: { display: "grid", gap: "var(--space-3, 12px)" } },
+      h(
+        "div",
+        { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" } },
+        h(
+          "span",
+          { style: { fontSize: "0.82rem", opacity: 0.8 } },
+          loading
+            ? "Scanning configured hosts…"
+            : `${rows.length} Hivepod agent${rows.length === 1 ? "" : "s"} across ${hosts.length} host${hosts.length === 1 ? "" : "s"}`,
+        ),
+        btn(loading ? "Refreshing…" : "Refresh", () => void loadAll(), { disabled: loading }),
+      ),
+      ...hostErrors.map((msg, idx) =>
+        h("p", { key: idx, role: "alert", style: { color: "var(--color-danger, #e5534b)", fontSize: "0.78rem", margin: 0 } }, msg),
+      ),
+      !loading &&
+        rows.length === 0 &&
+        h(
+          "p",
+          { style: { fontSize: "0.82rem", opacity: 0.72, margin: 0 } },
+          "No Hivepod containers found yet. Create one in Agents → New agent → Hivepod.",
+        ),
+      ...rows.map((row) => {
+        const key = `${row.hostId}:${row.containerName}`;
+        const busy = busyKey === key;
+        const inBuzz = Boolean(row.pubkey && ctx.agents.find?.(row.pubkey));
+        return h(
+          "div",
+          {
+            key,
+            className: "ui-card",
+            style: { padding: "var(--space-3, 12px)", display: "grid", gap: "6px" },
+          },
+          h(
+            "div",
+            { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+            h(
+              "div",
+              { style: { display: "grid", gap: "2px" } },
+              h("strong", { style: { fontSize: "0.9rem" } }, row.name),
+              h(
+                "span",
+                { style: { fontSize: "0.75rem", opacity: 0.72 } },
+                `${row.runtime} · ${row.hostName} · ${row.containerName}`,
+              ),
+            ),
+            h(
+              "span",
+              {
+                style: {
+                  fontSize: "0.75rem",
+                  fontWeight: 600,
+                  color: row.running
+                    ? "var(--color-success, #3fb950)"
+                    : "var(--color-danger, #e5534b)",
+                },
+              },
+              row.status,
+            ),
+          ),
+          h(
+            "div",
+            { style: { display: "flex", flexWrap: "wrap", gap: "8px" } },
+            row.running
+              ? btn("Restart", () => void runAction(row, "restart"), { disabled: busy })
+              : btn("Start", () => void runAction(row, "start"), { disabled: busy, variant: "prominent" }),
+            row.running && btn("Stop", () => void runAction(row, "stop"), { disabled: busy }),
+            inBuzz && nav?.open && btn("Open in Agents", () => openAgent(row.pubkey)),
+          ),
+        );
+      }),
+    );
+  }
+
+  function HivepodSettingsPage({ navigation }) {
+    useManagerVersion();
+    const ui = ctx.reflect.get("ui");
+    const hasAdminDaemon = manager
+      .listHosts()
+      .some((x) => x.kind === "daemon" && x.user?.role === "admin");
+    const routeTab =
+      navigation?.target?.kind === "settings" && navigation?.target?.route?.version === 1
+        ? asString(navigation.target.route.params)
+        : "";
+    const validTabs = ["hosts", "users", "tools", "accounts", "agents"];
+    const [tab, setTab] = React.useState(validTabs.includes(routeTab) ? routeTab : "hosts");
+
+    React.useEffect(() => {
+      if (validTabs.includes(routeTab)) {
+        setTab(routeTab);
+      }
+    }, [routeTab]);
+
+    const btn = React.useCallback(
+      (label, onClick, opts = {}) =>
+        ui?.Button
+          ? h(ui.Button, { type: "button", size: "sm", onClick, ...opts }, label)
+          : h("button", { type: "button", onClick, ...opts }, label),
+      [ui],
+    );
+
+    const wrapField = React.useCallback(
+      (label, description, child) =>
+        ui?.Field
+          ? h(ui.Field, { label, description }, child)
+          : h(
+              "label",
+              { style: { display: "grid", gap: "4px", fontSize: "0.875rem" } },
+              h("span", { style: { fontWeight: 500 } }, label),
+              child,
+              description &&
+                h("span", { style: { opacity: 0.72, fontSize: "0.75rem" } }, description),
+            ),
+      [ui],
+    );
+
+    const TABS = [
+      { id: "hosts", label: "Hosts" },
+      ...(hasAdminDaemon ? [{ id: "users", label: "Users" }] : []),
+      { id: "tools", label: "Tools" },
+      { id: "accounts", label: "Accounts" },
+      { id: "agents", label: "Agents" },
+    ];
+
+    return h(
+      "div",
+      { style: { display: "grid", gap: "var(--space-3, 14px)" } },
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", gap: "6px" } },
+        ...TABS.map((t) =>
+          btn(t.label, () => setTab(t.id), {
+            key: t.id,
+            variant: tab === t.id ? "prominent" : undefined,
+          }),
+        ),
+      ),
+      tab === "hosts" && h(HivepodHostsPanel, { btn, wrapField }),
+      tab === "users" && h(HivepodUsersPanel, { btn, wrapField }),
+      tab === "tools" && h(HivepodToolsPanel, { btn, wrapField }),
+      tab === "accounts" && h(HivepodAccountsPanel, { wrapField }),
+      tab === "agents" && h(HivepodAgentsPanel, { btn }),
+    );
+  }
+
+  if (ctx.settingsCards?.register) {
+    ctx.settingsCards.register({
+      id: "hivepod",
+      title: "Hivepod",
+      icon: HivepodIcon,
+      group: "Plugins",
+      component: HivepodSettingsPage,
+    });
+  }
 }
 
 export function apply(ctx) {

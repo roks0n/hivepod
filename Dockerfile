@@ -151,8 +151,9 @@ RUN arch="$(uname -m)" \
     && rm -rf /tmp/awscliv2.zip /tmp/aws-install \
     && /usr/local/lib/buzz-tools/bin/aws --version
 
-# Install sentry-cli into the credential-gated tools directory
-RUN curl -fsSL https://sentry.io/get-cli/ | INSTALL_DIR=/usr/local/lib/buzz-tools/bin sh \
+# Install sentry-cli v3 into the credential-gated tools directory
+# (Sentry CLI v4 renamed the binary to `sentry` and broke `sentry-cli` compatibility)
+RUN curl -fsSL https://sentry.io/get-cli/ | INSTALL_DIR=/usr/local/lib/buzz-tools/bin SENTRY_CLI_VERSION=3 sh \
     && if [ ! -x /usr/local/lib/buzz-tools/bin/sentry-cli ] && [ -x /usr/local/bin/sentry-cli ]; then \
          mv /usr/local/bin/sentry-cli /usr/local/lib/buzz-tools/bin/sentry-cli; \
        fi \

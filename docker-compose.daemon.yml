@@ -1,0 +1,31 @@
+# Self-hosted Hivepod Daemon — run behind Caddy, Nginx, Traefik, or Cloudflare Tunnel.
+# Zero SSH required for Buzz Desktop users; access is controlled by Nostr pubkeys (Admins & Users).
+#
+# Quick start:
+#   1. Set HIVEPOD_ADMINS to your Nostr npub (or 64-char hex pubkey) and HIVEPOD_PUBLIC_HOST to your domain.
+#   2. Run: docker compose -f docker-compose.daemon.yml up -d
+#   3. Run: docker compose -f docker-compose.daemon.yml logs hivepod-daemon
+#      Copy the one-time `hivepod://...` pairing link and paste it into
+#      Buzz Desktop -> Settings -> Plugins -> Hivepod -> Hosts.
+
+services:
+  hivepod-daemon:
+    image: ghcr.io/roks0n/hivepod-daemon:latest
+    container_name: hivepod-daemon
+    restart: unless-stopped
+    environment:
+      HIVEPOD_NAME: "${HIVEPOD_NAME:-Hivepod}"
+      HIVEPOD_PUBLIC_HOST: "${HIVEPOD_PUBLIC_HOST:-hivepod.example.com}"
+      HIVEPOD_ADMINS: "${HIVEPOD_ADMINS:?Set HIVEPOD_ADMINS to at least one npub1...}"
+      HIVEPOD_USERS: "${HIVEPOD_USERS:-}"
+      HIVEPOD_SANDBOX_IMAGE: "${HIVEPOD_SANDBOX_IMAGE:-ghcr.io/roks0n/hivepod:latest}"
+      HIVEPOD_MAX_MEMORY: "${HIVEPOD_MAX_MEMORY:-4g}"
+      HIVEPOD_MAX_CPUS: "${HIVEPOD_MAX_CPUS:-2}"
+    ports:
+      - "${HIVEPOD_LISTEN:-127.0.0.1:8443}:8443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - hivepod_daemon_data:/data
+
+volumes:
+  hivepod_daemon_data:
