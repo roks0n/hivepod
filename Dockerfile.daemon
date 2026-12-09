@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1.7
+FROM node:24-alpine
+
+RUN apk add --no-cache docker-cli ca-certificates
+
+WORKDIR /app
+COPY daemon/*.mjs /app/
+
+RUN chmod 0755 /app/server.mjs /app/cli.mjs \
+    && ln -sf /app/cli.mjs /usr/local/bin/hivepod-ctl \
+    && mkdir -p /data
+
+ENV NODE_ENV=production \
+    HIVEPOD_PORT=8443 \
+    HIVEPOD_BIND=0.0.0.0 \
+    HIVEPOD_DATA_DIR=/data \
+    HIVEPOD_SANDBOX_IMAGE=ghcr.io/roks0n/hivepod:latest
+
+EXPOSE 8443
+VOLUME ["/data"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
+  CMD wget -qO- http://127.0.0.1:8443/health >/dev/null 2>&1 || exit 1
+
+ENTRYPOINT ["node", "/app/server.mjs"]
