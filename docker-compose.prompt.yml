@@ -1,7 +1,0 @@
-services:
-  agent:
-    volumes:
-      - type: bind
-        source: ${AGENT_PROMPT_FILE:?AGENT_PROMPT_FILE is required}
-        target: /etc/buzz/system-prompt.md
-        read_only: true

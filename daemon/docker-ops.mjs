@@ -892,6 +892,176 @@ export class DockerOps {
     return { ok: true };
   }
 
+  async syncPiConfig({
+    volumeName,
+    image,
+    modelsJson,
+    authJson,
+    settingsJson,
+    defaultProvider,
+    defaultModel,
+  } = {}) {
+    const vol = this.validateVolumeName(volumeName);
+    if (!vol) throw new Error("Valid volume name is required.");
+
+    const parseOptionalObject = (raw, label) => {
+      if (raw === undefined || raw === null) return null;
+      if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+        let parsed;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch (err) {
+          throw new Error(`${label} is not valid JSON: ${err.message}`);
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error(`${label} must be a JSON object.`);
+        }
+        return parsed;
+      }
+      if (typeof raw === "object" && !Array.isArray(raw)) {
+        return raw;
+      }
+      throw new Error(`${label} must be a JSON object.`);
+    };
+
+    const models = parseOptionalObject(modelsJson, "models.json");
+    const auth = parseOptionalObject(authJson, "auth.json");
+    const settings = parseOptionalObject(settingsJson, "settings.json");
+    const overrideProvider = String(defaultProvider || "").trim();
+    const overrideModel = String(defaultModel || "").trim();
+
+    if (!models && !auth && !settings && !overrideProvider && !overrideModel) {
+      throw new Error("Provide at least models.json, auth.json, or settings.json.");
+    }
+
+    const providersObj =
+      models && models.providers && typeof models.providers === "object" && !Array.isArray(models.providers)
+        ? models.providers
+        : {};
+    const providerNames = Object.keys(providersObj).sort();
+    const authKeys = auth ? Object.keys(auth).sort() : [];
+
+    const settingsProvider =
+      settings && typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
+    const settingsModel =
+      settings && typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";
+
+    let chosenProvider = overrideProvider || settingsProvider;
+    let chosenModel =
+      overrideModel || (overrideProvider && overrideProvider !== settingsProvider ? "" : settingsModel);
+
+    if (!chosenProvider) {
+      for (const pName of providerNames) {
+        const pCfg = providersObj[pName];
+        const pModels = pCfg && Array.isArray(pCfg.models) ? pCfg.models : [];
+        if (pModels.some((m) => m && typeof m === "object" && typeof m.id === "string" && m.id.trim())) {
+          chosenProvider = pName;
+          break;
+        }
+      }
+    }
+    if (!chosenModel && chosenProvider && providersObj[chosenProvider]) {
+      const pModels = Array.isArray(providersObj[chosenProvider].models)
+        ? providersObj[chosenProvider].models
+        : [];
+      const first = pModels.find((m) => m && typeof m === "object" && typeof m.id === "string" && m.id.trim());
+      if (first) chosenModel = first.id.trim();
+    }
+
+    let sandboxSettings = null;
+    if (settings || models || chosenProvider || chosenModel) {
+      sandboxSettings = {
+        hideThinkingBlock: Boolean(settings?.hideThinkingBlock),
+      };
+      if (chosenProvider) sandboxSettings.defaultProvider = chosenProvider;
+      if (chosenModel) sandboxSettings.defaultModel = chosenModel;
+      if (Array.isArray(settings?.packages)) {
+        const safePkgs = settings.packages.filter(
+          (p) => typeof p === "string" && p.trim().startsWith("~/.pi/packages/"),
+        );
+        if (safePkgs.length) sandboxSettings.packages = safePkgs;
+      }
+    }
+
+    const envelope = JSON.stringify({ models, auth, settings: sandboxSettings });
+    if (Buffer.byteLength(envelope, "utf8") > 512 * 1024) {
+      throw new Error("Pi config payload exceeds 512 KiB limit.");
+    }
+
+    const img = await this.ensureImagePresent(image);
+    const writerScript = [
+      'const fs = require("fs");',
+      'const rl = require("readline").createInterface({ input: process.stdin });',
+      'rl.once("line", (line) => {',
+      "  rl.close();",
+      "  const data = JSON.parse(line);",
+      '  fs.mkdirSync("/dst/.pi/agent", { recursive: true });',
+      "  if (data.models !== null) {",
+      '    fs.writeFileSync("/dst/.pi/agent/models.json", JSON.stringify(data.models, null, 2) + "\\n", { mode: 0o600 });',
+      '    fs.chmodSync("/dst/.pi/agent/models.json", 0o600);',
+      "  }",
+      "  if (data.auth !== null) {",
+      '    fs.writeFileSync("/dst/.pi/agent/auth.json", JSON.stringify(data.auth, null, 2) + "\\n", { mode: 0o600 });',
+      '    fs.chmodSync("/dst/.pi/agent/auth.json", 0o600);',
+      "  }",
+      "  if (data.settings !== null) {",
+      '    fs.writeFileSync("/dst/.pi/agent/settings.json", JSON.stringify(data.settings, null, 2) + "\\n", { mode: 0o644 });',
+      "  }",
+      '  fs.chownSync("/dst", 1000, 1000);',
+      '  fs.chownSync("/dst/.pi", 1000, 1000);',
+      '  fs.chownSync("/dst/.pi/agent", 1000, 1000);',
+      '  for (const f of ["models.json", "auth.json", "settings.json"]) {',
+      '    const p = "/dst/.pi/agent/" + f;',
+      "    if (fs.existsSync(p)) fs.chownSync(p, 1000, 1000);",
+      "  }",
+      "  process.exit(0);",
+      "});",
+    ].join("\n");
+
+    const res = await this.execDocker(
+      [
+        "run",
+        "--rm",
+        "-i",
+        "--user",
+        "0:0",
+        "--network=none",
+        "--cap-drop",
+        "ALL",
+        "--cap-add",
+        "CHOWN",
+        "--cap-add",
+        "DAC_OVERRIDE",
+        "--cap-add",
+        "FOWNER",
+        "--security-opt",
+        "no-new-privileges:true",
+        "-v",
+        `${vol}:/dst`,
+        "--entrypoint",
+        "node",
+        img,
+        "-e",
+        writerScript,
+      ],
+      { stdin: `${envelope}\n`, timeoutMs: 25_000 },
+    );
+    if (res.code !== 0) {
+      throw new Error(`Failed to sync Pi config into ${vol}: ${res.stderr.trim() || `exit ${res.code}`}`);
+    }
+
+    return {
+      ok: true,
+      volume: vol,
+      providers: providerNames,
+      authKeys,
+      defaultProvider: chosenProvider,
+      defaultModel: chosenModel,
+    };
+  }
+
   async startInteractiveLogin({ runtimeKey, volumeName, image, onDone }) {
     const spec = RUNTIME_SPECS[runtimeKey];
     if (!spec || !spec.login || spec.login.mode === "terminal") {

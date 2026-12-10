@@ -431,6 +431,19 @@ attachWebSocketServer(server, {
           return { ok: true };
         }
 
+        case "pi.syncConfig": {
+          await assertCanAccessVolume(state, params.volumeName);
+          return docker.syncPiConfig({
+            volumeName: params.volumeName,
+            image: params.image,
+            modelsJson: params.modelsJson,
+            authJson: params.authJson,
+            settingsJson: params.settingsJson,
+            defaultProvider: params.defaultProvider,
+            defaultModel: params.defaultModel,
+          });
+        }
+
         default:
           throw new RpcError("UNKNOWN_METHOD", `Unknown RPC method: ${method}`);
       }
