@@ -1,6 +1,5 @@
-# Keep per-instance agent configs, prompts, and secrets out of git
+# Keep local agent configs, prompts, and secrets out of git
 agents/*
-!agents/.env.example
 !agents/*.example
 
 # Secrets & keys anywhere in the repo

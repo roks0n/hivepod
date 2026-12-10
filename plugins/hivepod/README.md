@@ -5,17 +5,19 @@ A Buzz Desktop (`block/buzz-app`) Cordis plugin that adds **Hivepod** (an always
 | Harness in Buzz | Mode | Teammate access (`respond_to`) | Offline activity history | Sign-in |
 |---|---|---|---|---|
 | **Hivepod** *(recommended for team agents)* | Persistent standalone `buzz-acp` container (`antigravity`, `claude`, `codex`, `opencode`, `pi`, `buzz-agent`) on Local Docker, a Hivepod Daemon, or SSH Docker | Configurable: **Anyone**, **Allowlist** (`npub` or hex), **Owner only**, or **Paused** | **Yes.** `buzz-acp-recorder` persists every turn in the agent's Docker volume | In-app OAuth or Device Login plus per-host shared auth volume |
-| **Antigravity (Hivepod)** | Local desktop container (`agy acp`) | Buzz Desktop local policy | Desktop `localStorage` | In-app Google OAuth or `./buzzctl login buzz-agy-<id>` |
-| **Claude (Hivepod)** | Local desktop container (`claude-agent-acp`) | Buzz Desktop local policy | Desktop `localStorage` | In-app Claude OAuth or `./buzzctl login buzz-claude-<id>` |
-| **Codex (Hivepod)** | Local desktop container (`codex-acp`) | Buzz Desktop local policy | Desktop `localStorage` | In-app ChatGPT Device Login or `./buzzctl login buzz-codex-<id>` |
-| **OpenCode (Hivepod)** | Local desktop container (`opencode acp`) | Buzz Desktop local policy | Desktop `localStorage` | Free OpenCode Zen models or `./buzzctl login buzz-opencode-<id>` |
-| **Pi (Hivepod)** | Local desktop container (`pi-acp`) | Buzz Desktop local policy | Desktop `localStorage` | `./buzzctl login buzz-pi-<id>` (`/login`) or `./buzzctl sync-pi` |
+| **Antigravity (Hivepod)** | Local desktop container (`agy acp`) | Buzz Desktop local policy | Desktop `localStorage` | In-app Google OAuth |
+| **Claude (Hivepod)** | Local desktop container (`claude-agent-acp`) | Buzz Desktop local policy | Desktop `localStorage` | In-app Claude OAuth |
+| **Codex (Hivepod)** | Local desktop container (`codex-acp`) | Buzz Desktop local policy | Desktop `localStorage` | In-app ChatGPT Device Login |
+| **OpenCode (Hivepod)** | Local desktop container (`opencode acp`) | Buzz Desktop local policy | Desktop `localStorage` | Free OpenCode Zen models or `docker run ... opencode auth login` |
+| **Pi (Hivepod)** | Local desktop container (`pi-acp`) | Buzz Desktop local policy | Desktop `localStorage` | In-app Pi config sync (`models.json` / `auth.json`) or `docker run ... pi` (`/login`) |
 
 ## Install or update in Buzz Desktop
 
-1. If you run containers on local Docker, build or pull the sandbox image from the repository root so `/usr/local/bin/buzz-acp-recorder` and `/usr/local/bin/buzz-standalone-ctl` are up to date:
+1. If you run containers on local Docker, pull or build the sandbox image from the repository root so `/usr/local/bin/buzz-acp-recorder` and `/usr/local/bin/buzz-standalone-ctl` are up to date:
    ```bash
-   ./buzzctl build
+   docker pull ghcr.io/roks0n/hivepod:latest
+   # Or build locally:
+   docker build -t buzz-agent-sandbox:latest .
    ```
    Skip this step if you only connect to a remote Hivepod Daemon.
 2. Open **Buzz Desktop > Settings > Plugins > Manage plugins > Add > Browse** (under *Add from folder*) and select:

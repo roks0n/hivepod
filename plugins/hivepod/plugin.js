@@ -271,7 +271,7 @@ const RUNTIME_SPECS = Object.freeze([
     logoutCmd: "rm -f /home/agent/.pi/agent/auth.json",
     login: {
       mode: "terminal",
-      hint: "Run './buzzctl sync-pi' to copy your host ~/.pi providers & models, or run the command below and type /login inside Pi:",
+      hint: "Sync your ~/.pi/agent config below, or run this command in a terminal and type /login inside Pi:",
     },
     fallbackModels: {
       current: "",
@@ -287,6 +287,353 @@ const BUZZ_MESSAGE_TOOLS = new Set([
   "send_message",
   "post_message",
 ]);
+
+const PI_CONFIG_WRITER_SCRIPT = [
+  'const fs = require("fs");',
+  'const rl = require("readline").createInterface({ input: process.stdin });',
+  'rl.once("line", (line) => {',
+  "  rl.close();",
+  "  const data = JSON.parse(line);",
+  '  fs.mkdirSync("/dst/.pi/agent", { recursive: true });',
+  "  if (data.models !== null) {",
+  '    fs.writeFileSync("/dst/.pi/agent/models.json", JSON.stringify(data.models, null, 2) + "\\n", { mode: 0o600 });',
+  '    fs.chmodSync("/dst/.pi/agent/models.json", 0o600);',
+  "  }",
+  "  if (data.auth !== null) {",
+  '    fs.writeFileSync("/dst/.pi/agent/auth.json", JSON.stringify(data.auth, null, 2) + "\\n", { mode: 0o600 });',
+  '    fs.chmodSync("/dst/.pi/agent/auth.json", 0o600);',
+  "  }",
+  "  if (data.settings !== null) {",
+  '    fs.writeFileSync("/dst/.pi/agent/settings.json", JSON.stringify(data.settings, null, 2) + "\\n", { mode: 0o644 });',
+  "  }",
+  '  fs.chownSync("/dst", 1000, 1000);',
+  '  fs.chownSync("/dst/.pi", 1000, 1000);',
+  '  fs.chownSync("/dst/.pi/agent", 1000, 1000);',
+  '  for (const f of ["models.json", "auth.json", "settings.json"]) {',
+  '    const p = "/dst/.pi/agent/" + f;',
+  "    if (fs.existsSync(p)) fs.chownSync(p, 1000, 1000);",
+  "  }",
+  "  process.exit(0);",
+  "});",
+].join("\n");
+
+function terminalLoginCommand(spec, targetHomeVol, effectiveImage, dockerHost = "") {
+  const img = String(effectiveImage || "buzz-agent-sandbox:latest").trim();
+  const cmd =
+    spec?.key === "pi"
+      ? "pi"
+      : spec?.key === "opencode"
+        ? "opencode auth login"
+        : spec?.acpCmd?.[0] || spec?.key || "sh";
+  const hostPrefix = dockerHost ? `-H ${dockerHost} ` : "";
+  return `docker ${hostPrefix}run --rm -it --network=host --user 1000:1000 -e HOME=/home/agent -v ${targetHomeVol}:/home/agent ${img} ${cmd}`;
+}
+
+function buildPiConfigEnvelope({
+  modelsJson,
+  authJson,
+  settingsJson,
+  defaultProvider,
+  defaultModel,
+} = {}) {
+  const parseOptionalObject = (raw, label) => {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch (err) {
+        throw new Error(`${label} is not valid JSON: ${err.message}`);
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(`${label} must be a JSON object.`);
+      }
+      return parsed;
+    }
+    if (typeof raw === "object" && !Array.isArray(raw)) return raw;
+    throw new Error(`${label} must be a JSON object.`);
+  };
+
+  const models = parseOptionalObject(modelsJson, "models.json");
+  const auth = parseOptionalObject(authJson, "auth.json");
+  const settings = parseOptionalObject(settingsJson, "settings.json");
+  const overrideProvider = String(defaultProvider || "").trim();
+  const overrideModel = String(defaultModel || "").trim();
+
+  if (!models && !auth && !settings && !overrideProvider && !overrideModel) {
+    throw new Error("Provide at least models.json, auth.json, or settings.json.");
+  }
+
+  const providersObj =
+    models && models.providers && typeof models.providers === "object" && !Array.isArray(models.providers)
+      ? models.providers
+      : {};
+  const providers = Object.keys(providersObj).sort();
+  const authKeys = auth ? Object.keys(auth).sort() : [];
+
+  const settingsProvider =
+    settings && typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
+  const settingsModel =
+    settings && typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";
+
+  let chosenProvider = overrideProvider || settingsProvider;
+  let chosenModel =
+    overrideModel || (overrideProvider && overrideProvider !== settingsProvider ? "" : settingsModel);
+
+  if (!chosenProvider) {
+    for (const pName of providers) {
+      const pCfg = providersObj[pName];
+      const pModels = pCfg && Array.isArray(pCfg.models) ? pCfg.models : [];
+      if (pModels.some((m) => m && typeof m === "object" && typeof m.id === "string" && m.id.trim())) {
+        chosenProvider = pName;
+        break;
+      }
+    }
+  }
+  if (!chosenModel && chosenProvider && providersObj[chosenProvider]) {
+    const pModels = Array.isArray(providersObj[chosenProvider].models)
+      ? providersObj[chosenProvider].models
+      : [];
+    const first = pModels.find((m) => m && typeof m === "object" && typeof m.id === "string" && m.id.trim());
+    if (first) chosenModel = first.id.trim();
+  }
+
+  let sandboxSettings = null;
+  if (settings || models || chosenProvider || chosenModel) {
+    sandboxSettings = {
+      hideThinkingBlock: Boolean(settings?.hideThinkingBlock),
+    };
+    if (chosenProvider) sandboxSettings.defaultProvider = chosenProvider;
+    if (chosenModel) sandboxSettings.defaultModel = chosenModel;
+    if (Array.isArray(settings?.packages)) {
+      const safePkgs = settings.packages.filter(
+        (p) => typeof p === "string" && p.trim().startsWith("~/.pi/packages/"),
+      );
+      if (safePkgs.length) sandboxSettings.packages = safePkgs;
+    }
+  }
+
+  const envelope = JSON.stringify({ models, auth, settings: sandboxSettings });
+  if (new TextEncoder().encode(envelope).length > 512 * 1024) {
+    throw new Error("Pi config payload exceeds 512 KiB limit.");
+  }
+
+  return {
+    envelope,
+    providers,
+    authKeys,
+    defaultProvider: chosenProvider,
+    defaultModel: chosenModel,
+  };
+}
+
+function createPiConfigSyncSection(React, h, selectStyle, textareaStyle) {
+  return function PiConfigSyncSection({ btn, disabled, onSync, onSuccess, onError }) {
+    const [open, setOpen] = React.useState(false);
+    const [modelsJson, setModelsJson] = React.useState("");
+    const [authJson, setAuthJson] = React.useState("");
+    const [settingsJson, setSettingsJson] = React.useState("");
+    const [defaultProvider, setDefaultProvider] = React.useState("");
+    const [defaultModel, setDefaultModel] = React.useState("");
+    const [loadedFiles, setLoadedFiles] = React.useState([]);
+    const [syncing, setSyncing] = React.useState(false);
+
+    const handleFiles = async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (!files.length) return;
+      onError?.("");
+      const names = [];
+      try {
+        for (const file of files) {
+          const text = await file.text();
+          const lower = String(file.name || "").toLowerCase();
+          if (lower === "models.json" || lower.endsWith("models.json")) {
+            setModelsJson(text);
+            names.push(file.name);
+          } else if (lower === "auth.json" || lower.endsWith("auth.json")) {
+            setAuthJson(text);
+            names.push(file.name);
+          } else if (lower === "settings.json" || lower.endsWith("settings.json")) {
+            setSettingsJson(text);
+            names.push(file.name);
+          } else {
+            // Inspect keys to auto-route renamed JSON files
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              if (parsed.providers && typeof parsed.providers === "object") {
+                setModelsJson(text);
+              } else if ("defaultProvider" in parsed || "defaultModel" in parsed || "hideThinkingBlock" in parsed) {
+                setSettingsJson(text);
+              } else {
+                setAuthJson(text);
+              }
+              names.push(file.name);
+            }
+          }
+        }
+        setLoadedFiles(names);
+      } catch (err) {
+        onError?.(`Could not read selected file: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        e.target.value = "";
+      }
+    };
+
+    const handleSync = async () => {
+      onError?.("");
+      setSyncing(true);
+      try {
+        const res = await onSync({
+          modelsJson,
+          authJson,
+          settingsJson,
+          defaultProvider,
+          defaultModel,
+        });
+        setAuthJson("");
+        setLoadedFiles([]);
+        setOpen(false);
+        const parts = [];
+        if (res?.providers?.length) parts.push(`providers: ${res.providers.join(", ")}`);
+        if (res?.authKeys?.length) parts.push(`auth: ${res.authKeys.join(", ")}`);
+        if (res?.defaultProvider || res?.defaultModel) {
+          parts.push(`default: ${[res.defaultProvider, res.defaultModel].filter(Boolean).join("/")}`);
+        }
+        onSuccess?.(`Synced Pi config${parts.length ? ` (${parts.join(" · ")})` : ""}.`);
+      } catch (err) {
+        onError?.(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSyncing(false);
+      }
+    };
+
+    return h(
+      "div",
+      { style: { display: "grid", gap: "8px", paddingTop: "2px" } },
+      h(
+        "div",
+        { style: { display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" } },
+        btn(open ? "Hide Pi config sync" : "Sync Pi config (models.json / auth.json)", () => setOpen((v) => !v), {
+          disabled,
+        }),
+      ),
+      open &&
+        h(
+          "div",
+          {
+            style: {
+              display: "grid",
+              gap: "8px",
+              padding: "10px",
+              borderRadius: "8px",
+              border: "1px solid var(--color-border, rgba(128,128,128,0.25))",
+              background: "rgba(128,128,128,0.06)",
+            },
+          },
+          h(
+            "p",
+            { style: { fontSize: "0.78rem", opacity: 0.85, margin: 0 } },
+            "Select or paste your ~/.pi/agent/models.json, auth.json, and/or settings.json to sync providers and credentials into this Pi volume.",
+          ),
+          h(
+            "label",
+            { style: { display: "grid", gap: "4px", fontSize: "0.78rem" } },
+            h("span", { style: { fontWeight: 600 } }, "Load JSON files (select one or multiple)"),
+            h("input", {
+              type: "file",
+              multiple: true,
+              accept: ".json,application/json",
+              disabled: disabled || syncing,
+              onChange: (e) => void handleFiles(e),
+              style: { fontSize: "0.78rem" },
+            }),
+            loadedFiles.length > 0 &&
+              h("span", { style: { opacity: 0.75 } }, `Loaded: ${loadedFiles.join(", ")}`),
+          ),
+          h(
+            "label",
+            { style: { display: "grid", gap: "4px", fontSize: "0.78rem" } },
+            h("span", { style: { fontWeight: 600 } }, "models.json (optional)"),
+            h("textarea", {
+              value: modelsJson,
+              disabled: disabled || syncing,
+              placeholder: '{"providers": { ... }}',
+              style: { ...textareaStyle, minHeight: "64px", fontFamily: "monospace", fontSize: "0.76rem" },
+              onChange: (e) => setModelsJson(e.target.value),
+            }),
+          ),
+          h(
+            "label",
+            { style: { display: "grid", gap: "4px", fontSize: "0.78rem" } },
+            h("span", { style: { fontWeight: 600 } }, "auth.json (optional — stored mode 0600)"),
+            h("textarea", {
+              value: authJson,
+              disabled: disabled || syncing,
+              placeholder: '{"anthropic": { ... }}',
+              style: { ...textareaStyle, minHeight: "64px", fontFamily: "monospace", fontSize: "0.76rem" },
+              onChange: (e) => setAuthJson(e.target.value),
+            }),
+          ),
+          h(
+            "label",
+            { style: { display: "grid", gap: "4px", fontSize: "0.78rem" } },
+            h("span", { style: { fontWeight: 600 } }, "settings.json (optional)"),
+            h("textarea", {
+              value: settingsJson,
+              disabled: disabled || syncing,
+              placeholder: '{"defaultProvider": "...", "defaultModel": "..."}',
+              style: { ...textareaStyle, minHeight: "48px", fontFamily: "monospace", fontSize: "0.76rem" },
+              onChange: (e) => setSettingsJson(e.target.value),
+            }),
+          ),
+          h(
+            "div",
+            { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" } },
+            h(
+              "label",
+              { style: { display: "grid", gap: "4px", fontSize: "0.78rem" } },
+              h("span", { style: { fontWeight: 600 } }, "Default provider (optional)"),
+              h("input", {
+                type: "text",
+                value: defaultProvider,
+                disabled: disabled || syncing,
+                placeholder: "Auto from models.json",
+                style: selectStyle,
+                onChange: (e) => setDefaultProvider(e.target.value),
+              }),
+            ),
+            h(
+              "label",
+              { style: { display: "grid", gap: "4px", fontSize: "0.78rem" } },
+              h("span", { style: { fontWeight: 600 } }, "Default model (optional)"),
+              h("input", {
+                type: "text",
+                value: defaultModel,
+                disabled: disabled || syncing,
+                placeholder: "Auto from models.json",
+                style: selectStyle,
+                onChange: (e) => setDefaultModel(e.target.value),
+              }),
+            ),
+          ),
+          h(
+            "div",
+            { style: { display: "flex", gap: "8px", alignItems: "center" } },
+            btn(syncing ? "Syncing…" : "Sync to volume", () => void handleSync(), {
+              variant: "prominent",
+              disabled:
+                disabled ||
+                syncing ||
+                (!modelsJson.trim() && !authJson.trim() && !settingsJson.trim() && !defaultProvider.trim() && !defaultModel.trim()),
+            }),
+            btn("Cancel", () => setOpen(false), { disabled: syncing }),
+          ),
+        ),
+    );
+  };
+}
 
 function defaultConfigFor(spec) {
   return Object.freeze({
@@ -1371,7 +1718,10 @@ class SandboxRuntime {
   async startInteractiveLogin(configInput, homeVol, workspaceVol) {
     const loginSpec = this.spec.login;
     if (!loginSpec || loginSpec.mode === "terminal") {
-      throw new Error(`Use './buzzctl login ${homeVol.replace(/_home$/, "")}' in your terminal.`);
+      const cfg = normalizeConfig(this.spec, configInput);
+      throw new Error(
+        `Run '${terminalLoginCommand(this.spec, homeVol, cfg.image || "buzz-agent-sandbox:latest")}' in your terminal.`,
+      );
     }
     if (!this.host.spawn) {
       throw new Error("Sign-in requires Buzz Desktop host process support.");
@@ -1527,6 +1877,69 @@ class SandboxRuntime {
       for (const key of [...this.seededHomes]) {
         if (key.startsWith(`${homeVol}<-`)) this.seededHomes.delete(key);
       }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async syncPiConfig(image, homeVol, payload) {
+    if (!this.host.spawn) {
+      throw new Error("Pi config sync requires Buzz Desktop host process support.");
+    }
+    if (!homeVol) throw new Error("Valid volume name is required.");
+    const built = buildPiConfigEnvelope(payload);
+    const stderr = [];
+    const proc = await this.host.spawn("docker", {
+      args: [
+        "run",
+        "--rm",
+        "-i",
+        "--user",
+        "0:0",
+        "--network=none",
+        "--cap-drop",
+        "ALL",
+        "--cap-add",
+        "CHOWN",
+        "--cap-add",
+        "DAC_OVERRIDE",
+        "--cap-add",
+        "FOWNER",
+        "--security-opt",
+        "no-new-privileges:true",
+        "-v",
+        `${homeVol}:/dst`,
+        "--entrypoint",
+        "node",
+        image || "buzz-agent-sandbox:latest",
+        "-e",
+        PI_CONFIG_WRITER_SCRIPT,
+      ],
+      onStderr: (chunk) => stderr.push(asString(chunk)),
+    });
+    const timer = setTimeout(() => void proc.kill(), 25_000);
+    try {
+      await proc.write(`${built.envelope}\n`);
+      const code = await proc.exited;
+      if (code !== 0) {
+        throw new Error(
+          `Failed to sync Pi config into ${homeVol} (exit ${code})${stderr.length ? `: ${stderr.join("").trim()}` : ""}`,
+        );
+      }
+      for (const key of [...this.seededHomes]) {
+        if (key.startsWith(`${homeVol}<-`)) this.seededHomes.delete(key);
+      }
+      this.modelCache = null;
+      writeStorage(this.modelCacheKey, null);
+      this.notify();
+      return {
+        ok: true,
+        volume: homeVol,
+        providers: built.providers,
+        authKeys: built.authKeys,
+        defaultProvider: built.defaultProvider,
+        defaultModel: built.defaultModel,
+      };
     } finally {
       clearTimeout(timer);
     }
@@ -2510,6 +2923,8 @@ function registerSandboxHarness(ctx, spec, HivepodIcon) {
     lineHeight: 1.45,
   };
 
+  const PiConfigSyncSection = createPiConfigSyncSection(React, h, selectStyle, textareaStyle);
+
   async function copyText(text) {
     if (ctx.host.writeClipboardText) {
       await ctx.host.writeClipboardText(text);
@@ -2672,7 +3087,7 @@ function registerSandboxHarness(ctx, spec, HivepodIcon) {
               ? "Ready (free models) · Optional login"
               : "Not signed in";
 
-    const cliCmd = `./buzzctl login ${targetHomeVol.replace(/_home$/, "")}`;
+    const cliCmd = terminalLoginCommand(spec, targetHomeVol, config.image || "buzz-agent-sandbox:latest");
 
     return h(
       "div",
@@ -2744,6 +3159,19 @@ function registerSandboxHarness(ctx, spec, HivepodIcon) {
               btn("Recheck", () => void checkStatus()),
               status === "signed-in" && btn("Sign out", () => void signOut(), { disabled }),
             ),
+            spec.key === "pi" &&
+              h(PiConfigSyncSection, {
+                btn,
+                disabled,
+                onSync: (payload) => runtime.syncPiConfig(config.image, targetHomeVol, payload),
+                onError: (msg) => setError(msg),
+                onSuccess: async (msg) => {
+                  setError("");
+                  setNotice(msg);
+                  await checkStatus();
+                  await onSignedIn?.(targetHomeVol);
+                },
+              }),
           )
         : phase === "idle" || phase === "done"
           ? h(
@@ -4832,7 +5260,7 @@ class StandaloneManager {
     throw new Error(
       dockerHost
         ? `Image '${cleanImage}' is not present on ${dockerHost}. Pull a registry image (e.g. ${DEFAULT_REMOTE_IMAGE}) in Settings → Plugins → Hivepod → Hosts, or build '${cleanImage}' on that server.`
-        : `Image '${cleanImage}' is not built locally yet. Run './buzzctl build' or pull '${DEFAULT_REMOTE_IMAGE}'.`,
+        : `Image '${cleanImage}' is not built locally yet. Run 'docker build -t ${cleanImage} .' or pull '${DEFAULT_REMOTE_IMAGE}'.`,
     );
   }
 
@@ -4961,11 +5389,88 @@ class StandaloneManager {
     return img;
   }
 
+  async syncPiConfig(image, homeVol, payload, hostId = "local", signal) {
+    if (!homeVol) throw new Error("Valid volume name is required.");
+    const host = this.getHost(hostId);
+    let result;
+    if (host.kind === "daemon") {
+      result = await this.getDaemonClient(host).rpc(
+        "pi.syncConfig",
+        {
+          volumeName: homeVol,
+          image: image || host.defaultImage,
+          modelsJson: payload?.modelsJson,
+          authJson: payload?.authJson,
+          settingsJson: payload?.settingsJson,
+          defaultProvider: payload?.defaultProvider,
+          defaultModel: payload?.defaultModel,
+        },
+        { timeoutMs: 30_000, signal },
+      );
+    } else {
+      const dockerHost = this.resolveDockerHost(hostId);
+      const built = buildPiConfigEnvelope(payload);
+      const img = await this.ensureImagePresent(image, hostId, { signal });
+      const res = await this.execDocker(
+        [
+          "run",
+          "--rm",
+          "-i",
+          "--user",
+          "0:0",
+          "--network=none",
+          "--cap-drop",
+          "ALL",
+          "--cap-add",
+          "CHOWN",
+          "--cap-add",
+          "DAC_OVERRIDE",
+          "--cap-add",
+          "FOWNER",
+          "--security-opt",
+          "no-new-privileges:true",
+          "-v",
+          `${homeVol}:/dst`,
+          "--entrypoint",
+          "node",
+          img,
+          "-e",
+          PI_CONFIG_WRITER_SCRIPT,
+        ],
+        { dockerHost, stdin: `${built.envelope}\n`, timeoutMs: 25_000, signal },
+      );
+      if (res.code !== 0) {
+        throw new Error(
+          `Failed to sync Pi config into ${homeVol}: ${res.stderr.trim() || `exit ${res.code}`}`,
+        );
+      }
+      result = {
+        ok: true,
+        volume: homeVol,
+        providers: built.providers,
+        authKeys: built.authKeys,
+        defaultProvider: built.defaultProvider,
+        defaultModel: built.defaultModel,
+      };
+    }
+    const piRt = this.runtimesByKey.get("pi");
+    if (piRt) {
+      piRt.modelCache = null;
+      writeStorage(piRt.modelCacheKey, null);
+      piRt.notify();
+    }
+    this.notify();
+    return result;
+  }
+
   async startInteractiveLogin(runtimeKey, image, homeVol, workspaceVol, hostId = "local") {
     const spec = standaloneSpecFor(runtimeKey);
     const loginSpec = spec?.login;
     if (!spec || !loginSpec || loginSpec.mode === "terminal") {
-      throw new Error(`Use './buzzctl login ${homeVol.replace(/_home$/, "")}' in your terminal.`);
+      const host = this.getHost(hostId);
+      throw new Error(
+        `Run '${terminalLoginCommand(spec, homeVol, image || host.defaultImage || DEFAULT_LOCAL_IMAGE, host.dockerHost)}' in your terminal.`,
+      );
     }
     const host = this.getHost(hostId);
     if (host.kind === "daemon") {
@@ -5934,6 +6439,8 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
     lineHeight: 1.45,
   };
 
+  const PiConfigSyncSection = createPiConfigSyncSection(React, h, selectStyle, textareaStyle);
+
   async function copyText(text) {
     if (ctx.host.writeClipboardText) {
       await ctx.host.writeClipboardText(text);
@@ -6308,9 +6815,7 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
               ? "Free tier ready (optional sign-in)"
               : "Not signed in";
 
-    const terminalCmd = host.dockerHost
-      ? `docker -H ${host.dockerHost} run -it --rm -v ${targetHomeVol}:/home/agent ${effectiveImage} ${spec.acpCmd[0] === "pi-acp" ? "pi" : spec.acpCmd[0]}`
-      : `./buzzctl login ${targetHomeVol.replace(/_home$/, "")}`;
+    const terminalCmd = terminalLoginCommand(spec, targetHomeVol, effectiveImage, host.dockerHost);
 
     return h(
       "div",
@@ -6359,7 +6864,21 @@ function registerStandaloneHarness(ctx, runtimesByKey, HivepodIcon) {
                 terminalCmd,
               ),
               btn(copiedKey === "cmd" ? "Copied!" : "Copy", () => void handleCopy("cmd", terminalCmd)),
+              btn("Recheck", () => void checkStatus()),
             ),
+            spec.key === "pi" &&
+              h(PiConfigSyncSection, {
+                btn,
+                disabled,
+                onSync: (payload) => manager.syncPiConfig(effectiveImage, targetHomeVol, payload, effectiveHostId),
+                onError: (msg) => setError(msg),
+                onSuccess: async (msg) => {
+                  setError("");
+                  setNotice(msg);
+                  await checkStatus();
+                  await onSignedIn?.(targetHomeVol);
+                },
+              }),
           )
         : phase === "idle" || phase === "done"
           ? h(

@@ -17,13 +17,11 @@ Each agent gets its own container, isolated `/workspace` and `/home/agent` Docke
 | **Buzz Desktop + Hivepod Daemon** | Teams sharing one Linux server with Nostr RBAC and no SSH access for users | Yes (always-on `buzz-acp` container on the daemon host) | Buzz Desktop **Settings > Plugins > Hivepod**, **My Agents**, and **Agent Sidebar** |
 | **Buzz Desktop: Hivepod (Local or SSH Docker)** | Always-on team agents hosted on your workstation or a Linux host over SSH | Yes (always-on `buzz-acp` container) | Buzz Desktop **Settings > Plugins > Hivepod**, **My Agents**, and **Agent Sidebar** |
 | **Buzz Desktop: `<Runtime> (Hivepod)`** | Personal local agents (`Antigravity`, `Claude`, `Codex`, `OpenCode`, `Pi`) | No (started on demand by Buzz Desktop) | Buzz Desktop **My Agents** and **Agent Sidebar** |
-| **Headless CLI (`./buzzctl`)** | Always-on agents managed from the terminal on a workstation, homelab, or VPS | Yes (Docker Compose service per agent) | Terminal (`./buzzctl` and `agents/<name>.env`) |
 
 ## Prerequisites
 
 - **Connecting to a remote Hivepod Daemon from Buzz Desktop:** Only Buzz Desktop and the Hivepod plugin are required. No local Docker or SSH access is needed on the client machine.
 - **Running a Hivepod Daemon or local containers:** Docker or Podman with Docker Compose v2 (`docker compose` or `podman compose`).
-- **Using `./buzzctl` commands:** `python3` for `join`, `claim-owner`, `sync-pi`, and `transcripts`; `jq` for `transcripts`; `ssh` and `rsync` for `deploy`.
 
 ## What runs inside the sandbox
 
@@ -32,7 +30,7 @@ Each agent gets its own container, isolated `/workspace` and `/home/agent` Docke
 - **Developer toolchain (`full` target).** Node.js 26 LTS, `pnpm`, Python 3 with `uv` and `uvx`, Git with `git-lfs` and Nostr git helpers, `rg`, `fd`, `tree`, `jq`, `yq`, `sqlite3`, `psql`, and `redis-cli`.
 - **Credential-gated tools and auto-MCP.** External CLIs (`gh`, `aws` v2, `sentry-cli` v3, `buzz`) and stdio MCP servers (`mcp-grafana`, `sentry-mcp`, read-only `alchemy-usage-mcp`) are installed outside default `$PATH`. At container startup, `docker/entrypoint.sh` symlinks a tool into `/tmp/agent-bin` and registers its MCP server only when its credentials are present. Unconfigured tools remain hidden.
 - **Persistent transcripts and tool index.** Always-on containers record ACP (Agent Client Protocol) turns in `/home/agent/.local/share/buzz-sandbox/transcripts` and build a compact index of enabled CLI and MCP tools so the agent knows what is available.
-- **Pre-built GHCR images.** Pushes to `master` publish `ghcr.io/roks0n/hivepod:latest` (sandbox) and `ghcr.io/roks0n/hivepod-daemon:latest` (daemon) via [.github/workflows/publish-image.yml](.github/workflows/publish-image.yml). You can pull these images directly or build locally with `./buzzctl build`.
+- **Pre-built GHCR images.** Pushes to `master` publish `ghcr.io/roks0n/hivepod:latest` (sandbox) and `ghcr.io/roks0n/hivepod-daemon:latest` (daemon) via [.github/workflows/publish-image.yml](.github/workflows/publish-image.yml). You can pull these images directly or build locally with `docker build -t buzz-agent-sandbox:latest .`.
 
 ## Option 1: Buzz Desktop (Hivepod plugin)
 
@@ -40,19 +38,15 @@ The Buzz 1.x Desktop (`block/buzz-app`) Cordis plugin in [plugins/hivepod/](plug
 
 ### Install the plugin
 
-1. If you plan to run agents on local Docker, either build the local image or pull the published image:
+1. If you plan to run agents on local Docker, either pull the published image or build it locally:
    ```bash
-   ./buzzctl build --pull
-   # Or pull the pre-built image and tag it locally:
    docker pull ghcr.io/roks0n/hivepod:latest
+   # Or build locally from this repository:
+   docker build --pull -t buzz-agent-sandbox:latest .
    ```
    Skip this step if you are only connecting to a remote Hivepod Daemon.
-2. Print the plugin folder path:
-   ```bash
-   ./buzzctl plugin-path
-   ```
-3. In Buzz Desktop, open **Settings > Plugins > Manage plugins > Add > Browse** (under *Add from folder*) and select `<repo>/plugins/hivepod`.
-4. Click **Install** and enable **Hivepod**.
+2. In Buzz Desktop, open **Settings > Plugins > Manage plugins > Add > Browse** (under *Add from folder*) and select `<repo>/plugins/hivepod`.
+3. Click **Install** and enable **Hivepod**.
 
 ![Hivepod enabled in Buzz Desktop Settings > Manage plugins](docs/media/01-settings-plugins.png)
 
@@ -63,7 +57,7 @@ Open **Settings > Plugins > Hivepod** to manage your hosts, users, tool credenti
 - **Hosts:** Local Docker is built in. To connect to a remote **Hivepod Daemon**, paste a one-time `hivepod://<host>?code=...` pairing link and click **Connect Daemon**. You can also expand **Advanced: Add Remote Docker Host over SSH (no daemon)** to target a remote Docker socket over SSH.
 - **Users** *(shown when connected to a Hivepod Daemon as an Admin)*: Add Nostr public keys (`npub1...` or 64-char hex) as **Admin** or **User**, generate one-time pairing links, change roles, or revoke access and active sessions.
 - **Tools:** Configure credentials once per host for **GitHub**, **Sentry**, **Grafana**, **AWS**, **Alchemy Usage**, **Model API Keys**, or **Custom Variables** (or paste a `.env` snippet). On a Hivepod Daemon, credentials live on the server at mode `0600` and are never exposed to non-admin Users. On Local or SSH Docker, credentials are written into each agent's isolated `/home/agent/.config/buzz-sandbox/tools.env` volume file at mode `0600`.
-- **Accounts:** Sign in once to a shared auth volume (`buzz-<runtime>-shared_home`) on any host so new agents on that host inherit your subscription credentials automatically.
+- **Accounts:** Sign in once to a shared auth volume (`buzz-<runtime>-shared_home`) on any host so new agents on that host inherit your subscription credentials automatically. For Pi, you can also upload or paste `~/.pi/agent/models.json`, `auth.json`, and `settings.json` directly into the Pi volume from the Accounts card.
 - **Agents:** View all Hivepod containers across every configured host and start, stop, restart, or open them in **Agents**.
 
 ### Create an agent in Buzz Desktop
@@ -141,137 +135,22 @@ Supported daemon environment variables in [docker-compose.daemon.yml](docker-com
 | `HIVEPOD_LISTEN` | `127.0.0.1:8443` | Host bind address and port mapped by `docker-compose.daemon.yml` |
 | `HIVEPOD_DATA_DIR` | `/data` | Persistent state directory for users, hashed invites, sessions, and `0600` tool secrets |
 
-## Option 3: Headless CLI (`./buzzctl`)
-
-Each CLI instance runs in its own isolated Docker Compose project (`buzz-agent-<name>`) so you can run many agents on one host with separate credentials and workspaces.
-
-### 1. Build the sandbox image
-
-```bash
-./buzzctl build
-```
-
-For a smaller image without Node.js, Python, or third-party ACP runtimes (only `buzz-agent`, `buzz-dev-mcp`, `git`, and `gh`):
-
-```bash
-./buzzctl build --target minimal
-```
-
-### 2. Initialize one or more agent instances
-
-```bash
-# Built-in buzz-agent (Anthropic, OpenAI or compatible, OpenRouter, or Databricks API keys)
-./buzzctl init researcher --runtime buzz-agent --keygen
-
-# Claude Code (claude-agent-acp)
-./buzzctl init coder --runtime claude --keygen
-
-# OpenAI Codex (codex-acp)
-./buzzctl init reviewer --runtime codex --keygen
-
-# Google Antigravity (agy acp)
-./buzzctl init gemini-dev --runtime antigravity --keygen
-
-# Pi coding agent (pi-acp)
-./buzzctl init pi-dev --runtime pi --keygen
-
-# OpenCode (opencode acp)
-./buzzctl init oc-dev --runtime opencode --keygen
-```
-
-Each command copies [agents/.env.example](agents/.env.example) to `agents/<name>.env` with `0600` permissions, generates a Nostr keypair, writes the private key into the env file, and prints the agent's public key (`npub` and `pk_hex`).
-
-### 3. Join a Buzz community and set ownership
-
-1. **Connect to a community.** Claim an invite link directly to join the community, write `BUZZ_RELAY_URL` into `agents/<name>.env`, and publish the agent's `kind:0` profile:
-   ```bash
-   ./buzzctl join <name> 'https://<your-community>.communities.buzz.xyz/invite/v2....'
-   ```
-   For a self-hosted relay without invite links, edit `BUZZ_RELAY_URL` in `agents/<name>.env` and register the agent's `pk_hex` or `npub` on the relay manually.
-2. **Claim ownership (required with the default `owner-only` policy).** New instances default to `BUZZ_ACP_RESPOND_TO=owner-only` and ignore messages until an owner is set. Register yourself as the owner on the relay (`kind:30177`):
-   ```bash
-   ./buzzctl claim-owner <name>
-   ```
-   This prompts for your personal Nostr private key (`nsec`, hidden input, never written to disk) and writes `BUZZ_ACP_AGENT_OWNER` and `BUZZ_AUTH_TAG` into `agents/<name>.env`. To allow teammates, set `BUZZ_ACP_RESPOND_TO` to `allowlist` (with `BUZZ_ACP_RESPOND_TO_ALLOWLIST`) or `anyone` in `agents/<name>.env`.
-
-### 4. Authenticate the LLM runtime and optional tools
-
-- **Subscription OAuth (recommended for `claude`, `codex`, `antigravity`, `pi`, and `opencode`).** Leave provider API key variables commented out in `agents/<name>.env` and run:
-  ```bash
-  ./buzzctl login <name>
-  ```
-  Credentials persist inside that agent's `home` Docker volume (`/home/agent`). For Claude, you can set `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token` on your host) in `agents/<name>.env` instead. For Pi, sync host models, auth, and local packages with `./buzzctl sync-pi <name>`.
-- **API keys (required for `buzz-agent`, optional for all other runtimes).** Set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or `GEMINI_API_KEY` in `agents/<name>.env`.
-- **Per-agent tools and secrets.** Add tool credentials (`GH_TOKEN`, `AWS_*`, `SENTRY_AUTH_TOKEN`, `GRAFANA_*`, `ALCHEMY_ACCESS_KEY`, `DATABASE_URL`) directly to `agents/<name>.env`.
-- **Optional read-only files (auto-detected by `./buzzctl`).**
-  - `agents/<name>.prompt.md`: custom system prompt mounted at `/etc/buzz/system-prompt.md`.
-  - `agents/<name>.key`: SSH private key mounted at `/run/secrets/ssh_key` (copied to `~/.ssh/id_ed25519` at mode `0600`).
-
-### 5. Start and manage instances
-
-```bash
-# Start one agent or all configured agents
-./buzzctl up coder
-./buzzctl up --all
-
-# Check status and resource limits (CLI, Hivepod standalone, and Desktop plugin agents)
-./buzzctl ps
-
-# Follow container logs
-./buzzctl logs coder -f
-
-# Inspect persisted ACP transcripts (list, read one conversation, or clear)
-./buzzctl transcripts coder
-
-# Show configured env var keys with values redacted
-./buzzctl env coder
-
-# Recreate container after editing agents/coder.env
-./buzzctl restart coder
-
-# Open a shell inside the agent's sandbox
-./buzzctl exec coder
-
-# Generate a standalone Nostr keypair
-./buzzctl keygen
-
-# Stop an instance (keeps config and volumes)
-./buzzctl down coder
-
-# Permanently remove container, volumes, and agents/coder.* files
-./buzzctl rm coder
-# Pass --keep-volumes to keep workspace and home volumes, or -y to skip confirmation
-```
-
-### Deploy CLI instances to a remote Linux host over SSH
-
-If you prefer `./buzzctl` over the Hivepod Daemon, sync the repository and your local `agents/*.env` configs over SSH, build remotely, and start the containers in one command:
-
-```bash
-# Sync project and all local agents/*.env configs, build remotely, and start all agents
-./buzzctl deploy user@remote-host.example.com ~/buzz-agent --all
-
-# Or deploy a single named agent
-./buzzctl deploy user@remote-host.example.com ~/buzz-agent coder
-```
-
 ## Environment isolation and secrets
 
-- `.gitignore` excludes `agents/*` (except `agents/.env.example`) and all `*.env`, `*.key`, and `*.pem` files. `.dockerignore` excludes the entire `agents/` directory from image builds.
-- For CLI instances, only variables listed in `agents/<name>.env` enter that container via Docker Compose `env_file`. Host shell variables never leak in.
+- `.gitignore` excludes `agents/*` and all `*.env`, `*.key`, and `*.pem` files. `.dockerignore` excludes the entire `agents/` directory from image builds.
 - For Hivepod Daemon instances, tool secrets are stored on the daemon host at mode `0600` (`HIVEPOD_DATA_DIR`), written only into the target agent's isolated volume when enabled, and never returned to non-admin Users.
 - Before `exec buzz-acp`, [docker/entrypoint.sh](docker/entrypoint.sh) strips host-side container controls (`AGENT_IMAGE`, `AGENT_MEM_LIMIT`, `AGENT_CPUS`, `AGENT_PIDS_LIMIT`, `AGENT_READ_ONLY_ROOTFS`, `AGENT_PROMPT_FILE`, `AGENT_SSH_KEY_FILE`, `GIT_REPOS`) and raw SSH key variables (`SSH_PRIVATE_KEY`, `SSH_PRIVATE_KEY_B64`).
 
 ## Runtime modes
 
-| `AGENT_RUNTIME` | Underlying ACP command | Default MCP | Subscription auth (`./buzzctl login <name>`) | API key auth |
+| `AGENT_RUNTIME` | Underlying ACP command | Default MCP | Subscription / OAuth auth | API key auth |
 |---|---|---|---|---|
 | `buzz-agent` *(default)* | `buzz-agent` | `buzz-dev-mcp` | API key only | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, or `DATABRICKS_HOST` |
-| `claude` | `claude-agent-acp` | built-in | `claude auth login` (or `CLAUDE_CODE_OAUTH_TOKEN`) | `ANTHROPIC_API_KEY` |
-| `codex` | `codex-acp` | built-in | `codex login --device-auth` (ChatGPT Plus, Pro, or Business) | `OPENAI_API_KEY` or `CODEX_API_KEY` |
-| `antigravity` *(alias `agy`)* | `agy acp --dangerously-skip-permissions` | built-in | `agy acp --login` (Google OAuth) | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
-| `pi` | `pi-acp` (`pi --mode rpc`) | built-in | `pi` then `/login` (or `./buzzctl sync-pi`) | Provider API keys |
-| `opencode` | `opencode acp` | built-in | `opencode auth login` | Provider API keys |
+| `claude` | `claude-agent-acp` | built-in | In-app OAuth (`claude auth login`) or `CLAUDE_CODE_OAUTH_TOKEN` | `ANTHROPIC_API_KEY` |
+| `codex` | `codex-acp` | built-in | In-app Device Login (`codex login --device-auth`) | `OPENAI_API_KEY` or `CODEX_API_KEY` |
+| `antigravity` *(alias `agy`)* | `agy acp --dangerously-skip-permissions` | built-in | In-app Google OAuth (`agy acp --login`) | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
+| `pi` | `pi-acp` (`pi --mode rpc`) | built-in | In-app Pi config sync (`models.json`/`auth.json`) or `docker run ... pi` (`/login`) | Provider API keys |
+| `opencode` | `opencode acp` | built-in | Free OpenCode Zen models or `docker run ... opencode auth login` | Provider API keys |
 | `custom` | `$BUZZ_ACP_AGENT_COMMAND` | optional (`BUZZ_ACP_MCP_COMMAND`) | Runtime-specific | Runtime-specific |
 
 ## Repository layout
@@ -284,13 +163,7 @@ If you prefer `./buzzctl` over the Hivepod Daemon, sync the repository and your 
 ├── AGENTS.md                        # Architecture, invariants, and checks for AI agents
 ├── Dockerfile                       # Multi-stage sandbox image (targets: minimal, full)
 ├── Dockerfile.daemon                # Minimal Node 24 Alpine image for hivepod-daemon
-├── buzzctl                          # Multi-instance lifecycle, auth, transcript, and SSH deploy CLI
-├── docker-compose.yml               # Hardened per-instance container definition
 ├── docker-compose.daemon.yml        # Self-hosted Hivepod Daemon Compose stack
-├── docker-compose.prompt.yml        # Auto-included overlay when agents/<name>.prompt.md exists
-├── docker-compose.ssh.yml           # Auto-included overlay when agents/<name>.key exists
-├── agents/
-│   └── .env.example                 # Documented per-instance environment template
 ├── daemon/
 │   ├── server.mjs                   # HTTP and WebSocket JSON-RPC control plane
 │   ├── ws-server.mjs                # Zero-dependency RFC 6455 WebSocket server

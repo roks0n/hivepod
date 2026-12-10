@@ -548,7 +548,7 @@ configure_runtime() {
       export BUZZ_ACP_AGENT_COMMAND="${BUZZ_ACP_AGENT_COMMAND:-claude-agent-acp}"
       mkdir -p "${HOME}/.claude"
       if [[ -z "${ANTHROPIC_API_KEY:-}" && -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" && ! -s "${HOME}/.claude/.credentials.json" ]]; then
-        log "Claude has no API key or OAuth credentials yet — run './buzzctl login <name>' (or set CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY)"
+        log "Claude has no API key or OAuth credentials yet — sign in via Hivepod Accounts (or set CLAUDE_CODE_OAUTH_TOKEN / ANTHROPIC_API_KEY)"
       fi
       ;;
 
@@ -557,7 +557,7 @@ configure_runtime() {
       export BUZZ_ACP_AGENT_COMMAND="${BUZZ_ACP_AGENT_COMMAND:-codex-acp}"
       mkdir -p "${HOME}/.codex"
       if [[ -z "${OPENAI_API_KEY:-}" && -z "${CODEX_API_KEY:-}" && ! -s "${HOME}/.codex/auth.json" ]]; then
-        log "Codex has no API key or ChatGPT OAuth credentials yet — run './buzzctl login <name>' (or set OPENAI_API_KEY)"
+        log "Codex has no API key or ChatGPT OAuth credentials yet — sign in via Hivepod Accounts (or set OPENAI_API_KEY)"
       fi
       ;;
 
@@ -598,7 +598,7 @@ configure_runtime() {
           log "Cleared modelProvider=gemini from Antigravity settings (no GEMINI_API_KEY set)"
         fi
         if [[ -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]]; then
-          log "Antigravity using persisted OAuth/ADC credentials (if unauthenticated, set GEMINI_API_KEY or run './buzzctl login <name>')"
+          log "Antigravity using persisted OAuth/ADC credentials (if unauthenticated, set GEMINI_API_KEY or sign in via Hivepod Accounts)"
         fi
       fi
       ;;
@@ -689,7 +689,7 @@ configure_runtime() {
 # ---------------------------------------------------------------------------
 # 8. Validate required Buzz settings and strip container-control env vars
 # ---------------------------------------------------------------------------
-[[ -n "${BUZZ_PRIVATE_KEY:-}" ]] || die "BUZZ_PRIVATE_KEY is required (generate one with: ./buzzctl keygen)"
+[[ -n "${BUZZ_PRIVATE_KEY:-}" ]] || die "BUZZ_PRIVATE_KEY is required (provision via Hivepod or buzz-standalone-ctl)"
 
 setup_ssh
 setup_gated_tools
