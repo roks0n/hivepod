@@ -23,6 +23,7 @@ ensure_dirs() {
     "${HOME}/.ssh" \
     "${HOME}/.config" \
     "${HOME}/.config/buzz-sandbox" \
+    "${HOME}/.config/opencode" \
     "${HOME}/.cache" \
     "${HOME}/.claude" \
     "${HOME}/.codex" \
@@ -46,6 +47,9 @@ is_reserved_tool_env_key() {
     BUZZ_SANDBOX_REAL_ACP_COMMAND|BUZZ_SANDBOX_REAL_ACP_ARGS|\
     BUZZ_ACP_TRANSCRIPT_DIR|BUZZ_ACP_RECORD_TRANSCRIPTS|\
     BUZZ_TOOL_INDEX_ENABLED|BUZZ_TOOL_INDEX_REFRESH_SECS|BUZZ_TOOL_INDEX_FILE|\
+    BUZZ_TOOL_INDEX_CACHE_FILE|BUZZ_TOOL_INDEX_CACHE_SECS|BUZZ_TOOL_INDEX_FORCE_REFRESH|\
+    BUZZ_TOOL_SKILLS_DIR|BUZZ_SANDBOX_RUNTIME|BUZZ_SANDBOX_MODE|\
+    BUZZ_GRAFANA_MCP_ARGS_JSON|BUZZ_SENTRY_MCP_ARGS_JSON|\
     BUZZ_EFFECTIVE_PROMPT_FILE|BUZZ_BASE_SYSTEM_PROMPT_FILE|BUZZ_BASE_SYSTEM_PROMPT_INLINE)
       return 0 ;;
     *)
@@ -272,14 +276,103 @@ setup_gated_tools() {
 
 # ---------------------------------------------------------------------------
 # 5. Auto-register / prune stdio MCP servers (mcp-grafana, sentry-mcp, alchemy-usage-mcp)
-#    Writes ONLY command paths (zero secrets written to disk).
+#    Writes ONLY command paths and validated flags (zero secrets written to disk).
 # ---------------------------------------------------------------------------
+resolve_mcp_server_args() {
+  local grafana_args=("-t" "stdio")
+  if [[ -x "${AGENT_BIN_DIR}/mcp-grafana" ]]; then
+    if [[ -n "${BUZZ_GRAFANA_MCP_ARGS:-}" ]]; then
+      local -a raw_toks=()
+      read -r -a raw_toks <<< "${BUZZ_GRAFANA_MCP_ARGS}"
+      local tok
+      for tok in "${raw_toks[@]}"; do
+        if [[ "${tok}" =~ ^--[A-Za-z0-9][A-Za-z0-9._=,-]*$ ]]; then
+          grafana_args+=("${tok}")
+        fi
+      done
+    elif [[ "${BUZZ_GRAFANA_MCP_FULL:-}" != "1" && "${BUZZ_GRAFANA_MCP_FULL:-}" != "true" ]]; then
+      local help_out=""
+      help_out="$("${AGENT_BIN_DIR}/mcp-grafana" --help 2>&1 || true)"
+      local candidates=(
+        "--disable-admin"
+        "--disable-agento11y"
+        "--disable-asserts"
+        "--disable-assistant"
+        "--disable-azuremonitor"
+        "--disable-cloudlogging"
+        "--disable-cloudwatch"
+        "--disable-config"
+        "--disable-dbo11y"
+        "--disable-docs"
+        "--disable-elasticsearch"
+        "--disable-errortracking"
+        "--disable-examples"
+        "--disable-graphite"
+        "--disable-incident"
+        "--disable-influxdb"
+        "--disable-notebooks"
+        "--disable-oncall"
+        "--disable-plugin"
+        "--disable-provisioning"
+        "--disable-pyroscope"
+        "--disable-quickwit"
+        "--disable-rendering"
+        "--disable-sift"
+        "--disable-snapshot"
+        "--disable-sql"
+        "--disable-user"
+        "--disable-xray"
+      )
+      if [[ "${BUZZ_GRAFANA_MCP_WRITE:-}" != "1" && "${BUZZ_GRAFANA_MCP_WRITE:-}" != "true" ]]; then
+        candidates=("--disable-write" "${candidates[@]}")
+      fi
+      local flag flag_name
+      for flag in "${candidates[@]}"; do
+        flag_name="${flag#--}"
+        # Go's flag package prints `-flag` in --help even though it accepts `--flag`.
+        if printf '%s\n' "${help_out}" | grep -qE "(^|[[:space:]])--?${flag_name}([[:space:]]|=|$)"; then
+          grafana_args+=("${flag}")
+        fi
+      done
+    fi
+  fi
+  export BUZZ_GRAFANA_MCP_ARGS_JSON
+  BUZZ_GRAFANA_MCP_ARGS_JSON="$(printf '%s\n' "${grafana_args[@]}" | jq -R . | jq -sc .)"
+
+  local sentry_args=()
+  if [[ -x "${AGENT_BIN_DIR}/sentry-mcp" ]]; then
+    local sentry_skills="${BUZZ_SENTRY_MCP_SKILLS:-}"
+    if [[ -z "${sentry_skills}" && "${BUZZ_SENTRY_MCP_FULL:-}" != "1" && "${BUZZ_SENTRY_MCP_FULL:-}" != "true" ]]; then
+      sentry_skills="inspect,triage"
+    fi
+    if [[ -n "${sentry_skills}" && "${sentry_skills}" =~ ^[A-Za-z0-9_,.-]+$ ]]; then
+      local sentry_help=""
+      sentry_help="$("${AGENT_BIN_DIR}/sentry-mcp" mcp --help 2>&1 || "${AGENT_BIN_DIR}/sentry-mcp" --help 2>&1 || true)"
+      if [[ "${sentry_help}" == *"--skills"* ]]; then
+        if [[ "${sentry_help}" == *"sentry-mcp mcp"* ]]; then
+          sentry_args+=("mcp" "--skills" "${sentry_skills}")
+        else
+          sentry_args+=("--skills=${sentry_skills}")
+        fi
+      fi
+    fi
+  fi
+  export BUZZ_SENTRY_MCP_ARGS_JSON
+  if [[ "${#sentry_args[@]}" -gt 0 ]]; then
+    BUZZ_SENTRY_MCP_ARGS_JSON="$(printf '%s\n' "${sentry_args[@]}" | jq -R . | jq -sc .)"
+  else
+    BUZZ_SENTRY_MCP_ARGS_JSON="[]"
+  fi
+}
+
 sync_json_mcp_file() {
   local file="$1"
   local mode="$2" # standard | opencode
   local has_grafana="$3"
   local has_sentry="$4"
   local has_alchemy="$5"
+  local grafana_args_json="${BUZZ_GRAFANA_MCP_ARGS_JSON:-[\"-t\",\"stdio\"]}"
+  local sentry_args_json="${BUZZ_SENTRY_MCP_ARGS_JSON:-[]}"
 
   # Skip creating unused config files when no MCP is enabled and file doesn't exist
   if [[ "${has_grafana}" -eq 0 && "${has_sentry}" -eq 0 && "${has_alchemy}" -eq 0 && ! -f "${file}" ]]; then
@@ -304,16 +397,18 @@ sync_json_mcp_file() {
       --argjson has_grafana "${has_grafana}" \
       --argjson has_sentry "${has_sentry}" \
       --argjson has_alchemy "${has_alchemy}" \
+      --argjson grafana_args "${grafana_args_json}" \
+      --argjson sentry_args "${sentry_args_json}" \
       --arg bin_dir "${AGENT_BIN_DIR}" \
       '
         .mcp = (if (.mcp | type) == "object" then .mcp else {} end)
         | if $has_grafana == 1 then
-            .mcp.grafana = {"type": "local", "command": [($bin_dir + "/mcp-grafana"), "-t", "stdio"], "enabled": true}
+            .mcp.grafana = {"type": "local", "command": ([$bin_dir + "/mcp-grafana"] + $grafana_args), "enabled": true}
           elif ((.mcp.grafana.command // []) | .[0]? // "" | startswith($bin_dir + "/")) then
             del(.mcp.grafana)
           else . end
         | if $has_sentry == 1 then
-            .mcp.sentry = {"type": "local", "command": [($bin_dir + "/sentry-mcp")], "enabled": true}
+            .mcp.sentry = {"type": "local", "command": ([$bin_dir + "/sentry-mcp"] + $sentry_args), "enabled": true}
           elif ((.mcp.sentry.command // []) | .[0]? // "" | startswith($bin_dir + "/")) then
             del(.mcp.sentry)
           else . end
@@ -328,16 +423,18 @@ sync_json_mcp_file() {
       --argjson has_grafana "${has_grafana}" \
       --argjson has_sentry "${has_sentry}" \
       --argjson has_alchemy "${has_alchemy}" \
+      --argjson grafana_args "${grafana_args_json}" \
+      --argjson sentry_args "${sentry_args_json}" \
       --arg bin_dir "${AGENT_BIN_DIR}" \
       '
         .mcpServers = (if (.mcpServers | type) == "object" then .mcpServers else {} end)
         | if $has_grafana == 1 then
-            .mcpServers.grafana = {"command": ($bin_dir + "/mcp-grafana"), "args": ["-t", "stdio"]}
+            .mcpServers.grafana = {"command": ($bin_dir + "/mcp-grafana"), "args": $grafana_args}
           elif ((.mcpServers.grafana.command // "") | startswith($bin_dir + "/")) then
             del(.mcpServers.grafana)
           else . end
         | if $has_sentry == 1 then
-            .mcpServers.sentry = {"command": ($bin_dir + "/sentry-mcp"), "args": []}
+            .mcpServers.sentry = {"command": ($bin_dir + "/sentry-mcp"), "args": $sentry_args}
           elif ((.mcpServers.sentry.command // "") | startswith($bin_dir + "/")) then
             del(.mcpServers.sentry)
           else . end
@@ -355,6 +452,8 @@ sync_codex_toml_mcps() {
   local has_grafana="$1"
   local has_sentry="$2"
   local has_alchemy="$3"
+  local grafana_args_json="${BUZZ_GRAFANA_MCP_ARGS_JSON:-[\"-t\",\"stdio\"]}"
+  local sentry_args_json="${BUZZ_SENTRY_MCP_ARGS_JSON:-[]}"
 
   if [[ "${has_grafana}" -eq 0 && "${has_sentry}" -eq 0 && "${has_alchemy}" -eq 0 && ! -f "${file}" ]]; then
     return 0
@@ -386,7 +485,7 @@ sync_codex_toml_mcps() {
         cat <<EOF
 [mcp_servers.grafana]
 command = "${AGENT_BIN_DIR}/mcp-grafana"
-args = ["-t", "stdio"]
+args = ${grafana_args_json}
 env_vars = ["GRAFANA_URL", "GRAFANA_SERVICE_ACCOUNT_TOKEN", "GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE", "GRAFANA_API_KEY", "GRAFANA_USERNAME", "GRAFANA_PASSWORD"]
 EOF
       fi
@@ -394,7 +493,7 @@ EOF
         cat <<EOF
 [mcp_servers.sentry]
 command = "${AGENT_BIN_DIR}/sentry-mcp"
-args = []
+args = ${sentry_args_json}
 env_vars = ["SENTRY_AUTH_TOKEN", "SENTRY_ACCESS_TOKEN", "SENTRY_HOST", "SENTRY_ORG", "SENTRY_PROJECT"]
 EOF
       fi
@@ -415,6 +514,7 @@ EOF
 
 sync_tool_mcps() {
   command -v jq >/dev/null 2>&1 || return 0
+  resolve_mcp_server_args
   local has_grafana=0
   local has_sentry=0
   local has_alchemy=0
@@ -467,8 +567,22 @@ setup_git() {
 # ---------------------------------------------------------------------------
 # Ad-hoc / plugin command mode (e.g. `docker run ... agy acp`, `docker run ... bash`)
 # When BUZZ_SANDBOX_PREPARE=1 (set by Buzz Desktop plugins), run tool/credential
-# gating & MCP sync before exec'ing the ACP agent command.
+# gating, MCP sync, and cached tool index/skills sync before exec'ing the agent.
 # ---------------------------------------------------------------------------
+detect_adhoc_runtime() {
+  local cmd_base
+  cmd_base="$(basename "${1:-}")"
+  case "${cmd_base}" in
+    agy) printf 'antigravity' ;;
+    claude|claude-agent-acp) printf 'claude' ;;
+    codex|codex-acp) printf 'codex' ;;
+    opencode) printf 'opencode' ;;
+    pi|pi-acp) printf 'pi' ;;
+    buzz-agent) printf 'buzz-agent' ;;
+    *) printf '' ;;
+  esac
+}
+
 if [[ $# -gt 0 && "$1" != --* ]]; then
   if [[ "${BUZZ_SANDBOX_PREPARE:-}" == "1" || "${BUZZ_SANDBOX_PREPARE:-}" == "true" ]]; then
     unset BUZZ_SANDBOX_PREPARE
@@ -478,6 +592,13 @@ if [[ $# -gt 0 && "$1" != --* ]]; then
     setup_gated_tools
     setup_git
     sync_tool_mcps
+    if [[ "${BUZZ_TOOL_INDEX_ENABLED:-true}" != "false" && "${BUZZ_TOOL_INDEX_ENABLED:-true}" != "0" ]] \
+       && [[ -x "/usr/local/bin/buzz-refresh-tool-index" ]] \
+       && command -v node >/dev/null 2>&1; then
+      BUZZ_SANDBOX_MODE="on-demand" \
+      BUZZ_SANDBOX_RUNTIME="$(detect_adhoc_runtime "$1")" \
+      /usr/local/bin/buzz-refresh-tool-index || true
+    fi
   fi
   exec "$@"
 fi
@@ -637,15 +758,17 @@ configure_runtime() {
     unset BUZZ_ACP_SYSTEM_PROMPT_FILE
   fi
 
-  # Generate compact CLI & MCP command index on startup and refresh every 24h
+  # Generate compact CLI & MCP command index, skills, and native global rules on startup and every 24h
   local tool_index_status="off"
   if [[ "${BUZZ_TOOL_INDEX_ENABLED:-true}" != "false" && "${BUZZ_TOOL_INDEX_ENABLED:-true}" != "0" ]] \
      && [[ -x "/usr/local/bin/buzz-refresh-tool-index" ]] \
      && command -v node >/dev/null 2>&1; then
+    export BUZZ_SANDBOX_MODE="standalone"
+    export BUZZ_SANDBOX_RUNTIME="${runtime}"
     export BUZZ_BASE_SYSTEM_PROMPT_FILE="${BUZZ_ACP_SYSTEM_PROMPT_FILE:-}"
     export BUZZ_BASE_SYSTEM_PROMPT_INLINE="${BUZZ_ACP_SYSTEM_PROMPT:-}"
     export BUZZ_EFFECTIVE_PROMPT_FILE="/tmp/buzz-effective-system-prompt.md"
-    if BUZZ_UPDATE_EFFECTIVE_PROMPT=1 /usr/local/bin/buzz-refresh-tool-index; then
+    if BUZZ_UPDATE_EFFECTIVE_PROMPT=1 /usr/local/bin/buzz-refresh-tool-index --force; then
       if [[ -s "${BUZZ_EFFECTIVE_PROMPT_FILE}" ]]; then
         export BUZZ_ACP_SYSTEM_PROMPT_FILE="${BUZZ_EFFECTIVE_PROMPT_FILE}"
         unset BUZZ_ACP_SYSTEM_PROMPT
@@ -656,7 +779,7 @@ configure_runtime() {
     if [[ "${refresh_secs}" =~ ^[0-9]+$ && "${refresh_secs}" -ge 60 ]]; then
       (
         while sleep "${refresh_secs}"; do
-          BUZZ_UPDATE_EFFECTIVE_PROMPT=1 /usr/local/bin/buzz-refresh-tool-index >/dev/null 2>&1 || true
+          BUZZ_UPDATE_EFFECTIVE_PROMPT=1 /usr/local/bin/buzz-refresh-tool-index --force >/dev/null 2>&1 || true
         done
       ) >/dev/null 2>&1 &
     fi
