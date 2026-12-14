@@ -548,7 +548,7 @@ function buildSkillsMap({
       useMcp
         ? "- **Primary interface:** use the **`alchemy` MCP tools** (`get_usage_summary`, `get_usage_time_series`)."
         : "- **Primary interface:** run the `alchemy-usage-mcp` CLI subcommands (`summary`, `time-series`).",
-      "- Constraints: max 30-day span per `time-series` request; up to 3 `groupBy` dimensions (`app`, `network`, `method`, `requestType`); do not mix CU meters (`SUPERNODE_CU`, `SUPERNODE_ENHANCED_CU`) with `SOLANA_GRPC_TB` or `SPONSORED_GAS`.",
+      "- Constraints: max 30-day span per `time-series` request; up to 3 `groupBy` dimensions (`app`, `network`, `method`, `requestType`); do not mix CU meters with `SOLANA_GRPC_TB` or `SPONSORED_GAS` (check `get_usage_time_series` `products` enum for valid meters).",
     ];
     if (useMcp) {
       lines.push("", "## Available `alchemy` MCP Tools", ...renderCategorizedMcpTools("alchemy", tools));

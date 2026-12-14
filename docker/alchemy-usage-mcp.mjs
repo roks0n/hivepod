@@ -14,6 +14,12 @@ const SERVER_NAME = "alchemy-usage-mcp";
 const SERVER_VERSION = "1.0.0";
 const DEFAULT_BASE_URL = "https://admin-api.alchemy.com/v1";
 const REQUEST_TIMEOUT_MS = Number(process.env.ALCHEMY_REQUEST_TIMEOUT_MS || "30000");
+const VALID_PRODUCTS = Object.freeze([
+  "SUPERNODE_CU",
+  "SOLANA_ARCHIVAL_CU",
+  "SPONSORED_GAS",
+  "SOLANA_GRPC_TB",
+]);
 
 function getAccessKey() {
   const key = (
@@ -229,9 +235,12 @@ const TOOLS = [
         },
         products: {
           type: "array",
-          items: { type: "string" },
+          items: {
+            type: "string",
+            enum: VALID_PRODUCTS,
+          },
           description:
-            "Optional product meters to query (defaults to ['SUPERNODE_CU'] for core RPC; other meters include 'SUPERNODE_ENHANCED_CU', 'SOLANA_GRPC_TB', 'SPONSORED_GAS'). Do not mix CU products with SOLANA_GRPC_TB or SPONSORED_GAS.",
+            "Optional product meters to query (defaults to ['SUPERNODE_CU']). Valid values: 'SUPERNODE_CU', 'SOLANA_ARCHIVAL_CU', 'SPONSORED_GAS', 'SOLANA_GRPC_TB'. Do not mix CU products with SOLANA_GRPC_TB or SPONSORED_GAS.",
         },
         metrics: {
           type: "array",
