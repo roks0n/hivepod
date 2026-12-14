@@ -340,7 +340,7 @@ function categorizeMcpTool(serverName, toolName) {
   return "Tools";
 }
 
-function renderCategorizedMcpTools(serverName, tools) {
+function renderCategorizedMcpTools(serverName, tools, { includeSignatures = true } = {}) {
   if (!Array.isArray(tools) || !tools.length) {
     return ["- Configured (tool discovery timed out or unavailable at index time)."];
   }
@@ -355,8 +355,12 @@ function renderCategorizedMcpTools(serverName, tools) {
     if (groups.size > 1) {
       out.push(`### ${cat}`);
     }
-    for (const t of items) {
-      out.push(`- \`${formatToolSignature(t)}\`${t.desc ? ` — ${t.desc}` : ""}`);
+    if (includeSignatures) {
+      for (const t of items) {
+        out.push(`- \`${formatToolSignature(t)}\`${t.desc ? ` — ${t.desc}` : ""}`);
+      }
+    } else {
+      out.push(`- ${items.map((t) => `\`${t.name}\``).join(", ")}`);
     }
   }
   return out;
@@ -435,6 +439,7 @@ function writeCache(fingerprint, data) {
 
 function buildSkillsMap({
   enabledSet,
+  runtime,
   supportsMcp,
   mode,
   defaults,
@@ -442,6 +447,9 @@ function buildSkillsMap({
   buzzHelp,
 }) {
   const skills = new Map();
+  // Antigravity natively stores per-tool MCP JSON schemas under ~/.gemini/antigravity-cli/mcp/,
+  // so keep its MCP skill catalogs ultra-compact to avoid redundant schema duplication.
+  const includeMcpSignatures = runtime !== "antigravity";
 
   // 1. Grafana MCP skill (only on MCP-capable harnesses)
   if (supportsMcp && enabledSet.has("mcp-grafana")) {
@@ -449,7 +457,7 @@ function buildSkillsMap({
     const lines = [
       "---",
       "name: buzz-grafana",
-      "description: Query Grafana datasources, dashboards, Prometheus metrics, Loki logs, and alerts via the grafana MCP server.",
+      "description: Workflow tips and categorized tool map for Grafana datasources, dashboards, Prometheus, Loki, and alerts. Only open when unsure which grafana MCP tool to pick.",
       "---",
       "",
       "# Grafana MCP Workflow",
@@ -458,14 +466,14 @@ function buildSkillsMap({
       "- Use the **`grafana` MCP tools** directly (do not shell out to `curl` for Grafana unless MCP lacks an operation).",
       "- If you do not know a datasource UID, call datasource listing/lookup first, then query metrics/logs with that exact UID.",
       "- Keep time windows narrow and aggregate in PromQL/LogQL so responses stay compact.",
-      "- Parameter suffix `*` means required.",
+      ...(includeMcpSignatures ? ["- Parameter suffix `*` means required."] : []),
       "",
       "## Available `grafana` MCP Tools",
-      ...renderCategorizedMcpTools("grafana", tools),
+      ...renderCategorizedMcpTools("grafana", tools, { includeSignatures: includeMcpSignatures }),
       "",
     ];
     skills.set("buzz-grafana", {
-      summary: "Query Grafana datasources, dashboards, Prometheus metrics, Loki logs, and alerts",
+      summary: "Workflow tips & categorized tool map for Grafana MCP",
       content: lines.join("\n"),
     });
   }
@@ -483,7 +491,7 @@ function buildSkillsMap({
     const lines = [
       "---",
       "name: buzz-sentry",
-      `description: Inspect Sentry issues, events, releases, and projects${hasSentryMcp ? " via the sentry MCP server" : " via sentry-cli"}.`,
+      `description: Workflow tips and tool map for Sentry issues, events, releases, and projects${hasSentryMcp ? " (prefer sentry MCP; only open if unsure which tool or CLI flag to use)" : " via sentry-cli"}.`,
       "---",
       "",
       "# Sentry Workflow",
@@ -497,10 +505,10 @@ function buildSkillsMap({
         ...(hasSentryCli
           ? ["- Only fall back to `sentry-cli` for CLI-specific commands not covered by the MCP server."]
           : []),
-        "- Parameter suffix `*` means required.",
+        ...(includeMcpSignatures ? ["- Parameter suffix `*` means required."] : []),
         "",
         "## Available `sentry` MCP Tools",
-        ...renderCategorizedMcpTools("sentry", tools),
+        ...renderCategorizedMcpTools("sentry", tools, { includeSignatures: includeMcpSignatures }),
       );
     }
 
@@ -816,7 +824,13 @@ function buildCompactIndexMarkdown({
 
   // Progressive-disclosure skill pointers.
   if (skills.size) {
-    lines.push("", "### Tool Skills (Read Before Complex Calls)");
+    lines.push(
+      "",
+      "### Tool Skills (Optional Runbooks)",
+      ...(runtime === "antigravity"
+        ? ["- Do **not** read a `buzz-*` `SKILL.md` before routine MCP calls if you already know the tool name—go straight to the MCP tool schema/call and only open the skill if you need workflow recipes or hit an error."]
+        : []),
+    );
     for (const [name, skill] of skills.entries()) {
       lines.push(`- \`${name}\`: ${skill.summary} (\`${path.join(SKILLS_ROOT, name, "SKILL.md")}\`)`);
     }
@@ -832,6 +846,7 @@ function buildCompactIndexMarkdown({
       'buzz messages send --channel <channel_id> --reply-to <event_id> --mention <sender_hex> --content "your reply"',
       "printf '%s' 'reply text' | buzz messages send --channel <channel_id> --reply-to <event_id> --content -",
       "```",
+      "- After `buzz messages send` succeeds, end your turn immediately with a minimal 1-word acknowledgement (e.g. `Done.`) — do not re-summarize the message you already sent.",
     );
     if (buzzHelp?.flags?.length) {
       lines.push("`buzz messages send` flags: " + buzzHelp.flags.join(" | "));
@@ -1012,6 +1027,7 @@ async function main() {
   const nowIso = new Date().toISOString();
   const skills = buildSkillsMap({
     enabledSet,
+    runtime,
     supportsMcp,
     mode,
     defaults,
